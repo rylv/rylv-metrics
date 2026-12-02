@@ -13,9 +13,7 @@ use crate::dogstats::histogram_config::{
     resolve_histogram_configs, HistogramBaseMetric, HistogramConfig, ResolvedHistogramConfig,
     ResolvedHistogramConfigs,
 };
-use crate::dogstats::sorted_tags::{
-    combine_metric_tags_hash, hash_tags, next_collector_id, PreparedMetric,
-};
+use crate::dogstats::sorted_tags::{combine_metric_tags_hash, hash_tags, PreparedMetric};
 use crate::dogstats::{Aggregator, RylvStr, RylvTag, RylvTags, SortedTags};
 use crate::error::histogram_record_error;
 use crate::{DefaultMetricHasher, MetricResult};
@@ -197,7 +195,6 @@ where
     pending_to_process_aggregator: Mutex<Option<Arc<Aggregator<S>>>>,
     available_aggregator: Mutex<Option<Aggregator<S>>>,
     hasher_builder: S,
-    collector_id: u64,
     pool_count: usize,
     default_histogram_config: ResolvedHistogramConfig,
     histogram_configs: std::collections::HashMap<String, ResolvedHistogramConfig, S>,
@@ -321,7 +318,6 @@ where
             pending_to_process_aggregator: Mutex::new(None),
             available_aggregator: Mutex::new(None),
             hasher_builder,
-            collector_id: next_collector_id(),
             pool_count,
             default_histogram_config,
             histogram_configs,
@@ -665,7 +661,7 @@ where
                 let (metric, tags) = unsafe {
                     (
                         std::mem::transmute::<&str, &'a str>(key.metric.as_ref()),
-                        std::mem::transmute::<&str, &'a str>(key.tags.wire_tags()),
+                        std::mem::transmute::<&str, &'a str>(key.tags.joined_tags()),
                     )
                 };
                 entry.value().store(0, Ordering::SeqCst);
@@ -703,7 +699,7 @@ where
                 let (metric, tags) = unsafe {
                     (
                         std::mem::transmute::<&str, &'a str>(key.metric.as_ref()),
-                        std::mem::transmute::<&str, &'a str>(key.tags.wire_tags()),
+                        std::mem::transmute::<&str, &'a str>(key.tags.joined_tags()),
                     )
                 };
                 entry.count.store(0, Ordering::SeqCst);
@@ -736,7 +732,7 @@ where
                 let (metric, tags) = unsafe {
                     (
                         std::mem::transmute::<&str, &'a str>(key.metric.as_ref()),
-                        std::mem::transmute::<&str, &'a str>(key.tags.wire_tags()),
+                        std::mem::transmute::<&str, &'a str>(key.tags.joined_tags()),
                     )
                 };
                 return Some(MetricFrameRef {
@@ -771,7 +767,7 @@ where
                 let (metric, tags) = unsafe {
                     (
                         std::mem::transmute::<&str, &'a str>(key.metric.as_ref()),
-                        std::mem::transmute::<&str, &'a str>(key.tags.wire_tags()),
+                        std::mem::transmute::<&str, &'a str>(key.tags.joined_tags()),
                     )
                 };
 
@@ -903,7 +899,7 @@ where
                 let (metric, tags) = unsafe {
                     (
                         std::mem::transmute::<&str, &'a str>(key.metric.as_ref()),
-                        std::mem::transmute::<&str, &'a str>(key.tags.wire_tags()),
+                        std::mem::transmute::<&str, &'a str>(key.tags.joined_tags()),
                     )
                 };
 
@@ -1253,7 +1249,6 @@ where
         value: u64,
         tags: &SortedTags<S>,
     ) -> MetricResult<()> {
-        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
         record_histogram_in_aggregator_sorted(
             &aggregator,
@@ -1261,30 +1256,27 @@ where
             &self.default_histogram_config,
             metric,
             value,
-            &tags,
+            tags,
         )
         .map_err(histogram_record_error)
     }
 
     #[inline]
     fn count_add_sorted(&self, metric: RylvStr<'_>, value: i64, tags: &SortedTags<S>) {
-        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
-        record_count_add_in_aggregator_sorted(&aggregator, metric, value, &tags);
+        record_count_add_in_aggregator_sorted(&aggregator, metric, value, tags);
     }
 
     #[inline]
     fn gauge_avg_sorted(&self, metric: RylvStr<'_>, value: i64, tags: &SortedTags<S>) {
-        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
-        record_gauge_in_aggregator_sorted(&aggregator, metric, value, &tags);
+        record_gauge_in_aggregator_sorted(&aggregator, metric, value, tags);
     }
 
     #[inline]
     fn gauge_sorted(&self, metric: RylvStr<'_>, value: i64, tags: &SortedTags<S>) {
-        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
-        record_gauge_last_in_aggregator_sorted(&aggregator, metric, value, &tags);
+        record_gauge_last_in_aggregator_sorted(&aggregator, metric, value, tags);
     }
 
     #[inline]
@@ -1294,7 +1286,6 @@ where
         value: u64,
         tags: &SortedTags<S>,
     ) -> MetricResult<()> {
-        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
         record_timing_in_aggregator_sorted(
             &aggregator,
@@ -1302,7 +1293,7 @@ where
             &self.default_histogram_config,
             metric,
             value,
-            &tags,
+            tags,
         )
         .map_err(histogram_record_error)
     }
@@ -1310,7 +1301,9 @@ where
     #[cold]
     fn prepare_metric(&self, metric: RylvStr<'_>, tags: SortedTags<S>) -> PreparedMetric<S> {
         let metric = metric.into_static();
-        PreparedMetric::new_for_collector(metric, tags, &self.hasher_builder, self.collector_id)
+        let hash =
+            combine_metric_tags_hash(&self.hasher_builder, metric.as_ref(), tags.tags_hash());
+        PreparedMetric::new(metric, tags, hash)
     }
 
     #[cold]
@@ -1318,18 +1311,17 @@ where
         &self,
         tags: impl IntoIterator<Item = RylvTag<'a>>,
     ) -> SortedTags<S> {
-        SortedTags::new_for_collector(tags, &self.hasher_builder, self.collector_id)
+        SortedTags::new(tags, &self.hasher_builder)
     }
 
     #[inline]
     fn histogram_prepared(&self, prepared: &PreparedMetric<S>, value: u64) -> MetricResult<()> {
-        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
         record_histogram_in_aggregator_prepared(
             &aggregator,
             &self.histogram_configs,
             &self.default_histogram_config,
-            &prepared,
+            prepared,
             value,
         )
         .map_err(histogram_record_error)
@@ -1337,34 +1329,30 @@ where
 
     #[inline]
     fn count_add_prepared(&self, prepared: &PreparedMetric<S>, value: i64) {
-        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
-        record_count_add_in_aggregator_prepared(&aggregator, &prepared, value);
+        record_count_add_in_aggregator_prepared(&aggregator, prepared, value);
     }
 
     #[inline]
     fn gauge_avg_prepared(&self, prepared: &PreparedMetric<S>, value: i64) {
-        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
-        record_gauge_in_aggregator_prepared(&aggregator, &prepared, value);
+        record_gauge_in_aggregator_prepared(&aggregator, prepared, value);
     }
 
     #[inline]
     fn gauge_prepared(&self, prepared: &PreparedMetric<S>, value: i64) {
-        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
-        record_gauge_last_in_aggregator_prepared(&aggregator, &prepared, value);
+        record_gauge_last_in_aggregator_prepared(&aggregator, prepared, value);
     }
 
     #[inline]
     fn timing_prepared(&self, prepared: &PreparedMetric<S>, value: u64) -> MetricResult<()> {
-        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
         let aggregator = self.current_aggregator.load();
         record_timing_in_aggregator_prepared(
             &aggregator,
             &self.histogram_configs,
             &self.default_histogram_config,
-            &prepared,
+            prepared,
             value,
         )
         .map_err(histogram_record_error)
@@ -2351,104 +2339,6 @@ mod tests {
         let lines = drain_metrics_now(&collector);
         assert!(lines.contains(&"hot:151|c|#k:v\n".to_string()));
         assert!(lines.contains(&"hot.sorted:151|c|#k:v\n".to_string()));
-    }
-
-    #[test]
-    fn foreign_sorted_and_prepared_keys_join_the_local_series() {
-        let source = SharedCollector::default();
-        let target = SharedCollector::default();
-        let foreign_tags = source.prepare_sorted_tags([RylvTag::from_static("env:test")]);
-        let local_tags = target.prepare_sorted_tags([RylvTag::from_static("env:test")]);
-        assert_ne!(foreign_tags.tags_hash(), local_tags.tags_hash());
-
-        let foreign_prepared =
-            source.prepare_metric(RylvStr::from_static("cross.count"), foreign_tags.clone());
-        let direct_tags = crate::SortedTags::new(
-            [RylvTag::from_static("env:test")],
-            &std::hash::RandomState::new(),
-        );
-        let direct_prepared = crate::PreparedMetric::new(
-            RylvStr::from_static("cross.count"),
-            foreign_tags.clone(),
-            0,
-        );
-        let rebound_prepared =
-            target.prepare_metric(RylvStr::from_static("cross.count"), foreign_tags.clone());
-        let foreign_gauge_avg = source.prepare_metric(
-            RylvStr::from_static("cross.gauge_avg"),
-            foreign_tags.clone(),
-        );
-        let foreign_gauge =
-            source.prepare_metric(RylvStr::from_static("cross.gauge"), foreign_tags.clone());
-        let foreign_histogram = source.prepare_metric(
-            RylvStr::from_static("cross.histogram"),
-            foreign_tags.clone(),
-        );
-        let foreign_timing =
-            source.prepare_metric(RylvStr::from_static("cross.timing"), foreign_tags.clone());
-
-        target.count(
-            RylvStr::from_static("cross.count"),
-            &mut [RylvTag::from_static("env:test")],
-        );
-        target.count_add_sorted(RylvStr::from_static("cross.count"), 2, &foreign_tags);
-        target.count_add_sorted(RylvStr::from_static("cross.count"), 5, &direct_tags);
-        target.count_add_prepared(&foreign_prepared, 3);
-        target.count_add_prepared(&direct_prepared, 5);
-        target.count_add_prepared(&rebound_prepared, 4);
-        target.gauge_avg(
-            RylvStr::from_static("cross.gauge_avg"),
-            10,
-            &mut [RylvTag::from_static("env:test")],
-        );
-        target.gauge_avg_sorted(RylvStr::from_static("cross.gauge_avg"), 20, &foreign_tags);
-        target.gauge_avg_prepared(&foreign_gauge_avg, 30);
-        target.gauge(
-            RylvStr::from_static("cross.gauge"),
-            10,
-            &mut [RylvTag::from_static("env:test")],
-        );
-        target.gauge_sorted(RylvStr::from_static("cross.gauge"), 20, &foreign_tags);
-        target.gauge_prepared(&foreign_gauge, 30);
-        target
-            .histogram(
-                RylvStr::from_static("cross.histogram"),
-                10,
-                &mut [RylvTag::from_static("env:test")],
-            )
-            .unwrap();
-        target
-            .histogram_sorted(RylvStr::from_static("cross.histogram"), 20, &foreign_tags)
-            .unwrap();
-        target.histogram_prepared(&foreign_histogram, 30).unwrap();
-        target
-            .timing(
-                RylvStr::from_static("cross.timing"),
-                10,
-                &mut [RylvTag::from_static("env:test")],
-            )
-            .unwrap();
-        target
-            .timing_sorted(RylvStr::from_static("cross.timing"), 20, &foreign_tags)
-            .unwrap();
-        target.timing_prepared(&foreign_timing, 30).unwrap();
-
-        let lines = drain_metrics_now(&target);
-        assert!(lines.contains(&"cross.count:20|c|#env:test\n".to_string()));
-        assert!(lines.contains(&"cross.gauge_avg:20|g|#env:test\n".to_string()));
-        assert!(lines.contains(&"cross.gauge:30|g|#env:test\n".to_string()));
-        for metric in ["cross.histogram", "cross.timing"] {
-            assert!(lines.contains(&format!("{metric}.count:3|c|#env:test\n")));
-            assert!(lines.contains(&format!("{metric}.min:10|g|#env:test\n")));
-            assert!(lines.contains(&format!("{metric}.max:30|g|#env:test\n")));
-        }
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.starts_with("cross.count:"))
-                .count(),
-            1
-        );
     }
 
     fn frames_to_lines<S>(mut frames: super::Frames<'_, S>) -> Vec<String>

@@ -45,19 +45,19 @@ pub use typed_tags::{RylvTags, RylvTagsGuard};
 ///
 /// # Choosing the Right Variant
 ///
-/// | Variant | When to use | `into_static()` cost |
+/// | Variant | When to use | `to_cow()` cost |
 /// |---------|-------------|-----------------|
-/// | `RylvStr::Static` | Compile-time string literals (`from_static("...")`) | No allocation |
-/// | `RylvStr::Borrowed` | Short-lived `&str` references (via `From<&str>`) | Copies into an `Arc<str>` |
-/// | `RylvStr::Owned` | Runtime-generated strings (via `From<String>`) | Moves the existing `Arc` |
+/// | `RylvStr::Static` | Compile-time string literals (`from_static("...")`) | Zero-copy (`Cow::Borrowed`) |
+/// | `RylvStr::Borrowed` | Short-lived `&str` references (via `From<&str>`) | Allocates (`Cow::Owned`) |
+/// | `RylvStr::Owned` | Runtime-generated strings (via `From<String>`) | Allocates (`Cow::Owned`) |
 ///
 /// For best performance, use `RylvStr::from_static()` whenever the string is known
 /// at compile time. This avoids heap allocation when the aggregator stores a new metric key.
 #[derive(Debug, Clone)]
 pub enum RylvStr<'a> {
-    /// A borrowed `&'static str`. No allocation on `into_static()`.
+    /// A borrowed `&'static str`. Zero-copy on `to_cow()`.
     Static(&'static str),
-    /// A borrowed non-static `&str`. Copied on `into_static()`.
+    /// A borrowed non-static `&str`. Clones on `to_cow()`.
     Borrowed(&'a str),
     /// An owned String stored in an `Arc` for cheap cloning.
     Owned(Arc<String>),

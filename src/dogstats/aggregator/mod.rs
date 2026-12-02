@@ -1,8 +1,7 @@
 use super::histogram_config::{HistogramBaseMetric, HistogramBaseMetrics};
 use super::slice_utils::equal_slice;
 use super::sorted_tags::{
-    metric_tags_fingerprint, metric_tags_fingerprint_from_tags, next_metric_id, unique_sorted_tags,
-    SortedTags,
+    metric_tags_fingerprint, metric_tags_fingerprint_from_tags, next_metric_id, SortedTags,
 };
 use super::RylvStr;
 use crate::{DefaultMetricHasher, PreparedMetric, RylvTag};
@@ -115,7 +114,7 @@ impl LookupKey<'_> {
 
     fn compare_tags_joined(&self, joined_tags: &str, tag_count: usize) -> bool {
         let compare = self.tags;
-        if tag_count != unique_sorted_tags(compare).count() {
+        if tag_count != compare.len() {
             return false;
         }
         if joined_tags.len() != Self::joined_tags_len(compare) {
@@ -127,8 +126,8 @@ impl LookupKey<'_> {
 
         let joined = joined_tags.as_bytes();
         let mut offset = 0usize;
-        let mut tags = unique_sorted_tags(compare).peekable();
-        while let Some(tag) = tags.next() {
+        let last_index = compare.len() - 1;
+        for (index, tag) in compare.iter().enumerate() {
             match tag {
                 RylvTag::Full(t) => {
                     if !Self::compare_advance_offset(joined, &mut offset, t.as_ref().as_bytes()) {
@@ -148,7 +147,7 @@ impl LookupKey<'_> {
                 }
             }
 
-            if tags.peek().is_some() {
+            if index < last_index {
                 if offset >= joined.len() || joined[offset] != b',' {
                     return false;
                 }
@@ -169,11 +168,10 @@ impl LookupKey<'_> {
     }
 
     fn joined_tags_len(tags: &[RylvTag<'_>]) -> usize {
-        let unique_count = unique_sorted_tags(tags).count();
-        unique_sorted_tags(tags)
-            .map(super::RylvTag::len)
-            .sum::<usize>()
-            + unique_count.saturating_sub(1)
+        if tags.is_empty() {
+            return 0;
+        }
+        tags.iter().map(super::RylvTag::len).sum::<usize>() + tags.len() - 1
     }
 }
 

@@ -4,7 +4,7 @@
 //!
 //! ## Features
 //!
-//! - **High Performance**: Sharded aggregation and optimized UDP batching
+//! - **High Performance**: Lock-free data structures and optimized UDP batching
 //! - **Client-Side Aggregation**: Reduces network overhead by aggregating metrics before sending
 //! - **Multiple Writer Backends**: Simple, `LinuxBatch`, `AppleBatch`, and Custom writers
 //! - **Metric Types**: Histograms, Counters, and Gauges
@@ -23,7 +23,7 @@
 //! let options = MetricCollectorOptions {
 //!     max_udp_packet_size: 1432,
 //!     max_udp_batch_size: 10,
-//!     flush_interval: Duration::from_secs(2),
+//!     flush_interval: Duration::from_secs(10),
 //!     writer_type: rylv_metrics::DEFAULT_STATS_WRITER_TYPE,
 //!     ..Default::default()
 //! };

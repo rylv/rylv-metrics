@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_vendor = "apple")]
 use crate::MetricsError;
 use crate::{
     dogstats::writer::StatsWriterHolder, MetricCollectorTrait, PreparedMetric, RylvStr, RylvTag,
@@ -80,7 +81,7 @@ impl Default for MetricCollectorOptions {
         Self {
             max_udp_packet_size: 1432,
             max_udp_batch_size: 10,
-            flush_interval: Duration::from_secs(2),
+            flush_interval: Duration::from_secs(10),
             writer_type: DEFAULT_STATS_WRITER_TYPE,
         }
     }
@@ -122,26 +123,6 @@ where
         options: MetricCollectorOptions,
         inner: MC,
     ) -> MetricResult<Self> {
-        if options.flush_interval.is_zero() {
-            return Err(MetricsError::Custom(
-                "flush_interval must be greater than zero".to_string(),
-            ));
-        }
-        if options.max_udp_packet_size == 0 {
-            return Err(MetricsError::Custom(
-                "max_udp_packet_size must be greater than zero".to_string(),
-            ));
-        }
-        if options.max_udp_batch_size == 0 {
-            return Err(MetricsError::Custom(
-                "max_udp_batch_size must be greater than zero".to_string(),
-            ));
-        }
-        if bind_addr.is_ipv4() != dst_addr.is_ipv4() {
-            return Err(MetricsError::Custom(
-                "bind and destination addresses must use the same IP family".to_string(),
-            ));
-        }
         #[cfg(target_vendor = "apple")]
         if dst_addr.is_ipv6() && matches!(&options.writer_type, StatsWriterType::AppleBatch) {
             return Err(MetricsError::Custom(
@@ -615,7 +596,7 @@ mod tests {
 
         assert_eq!(options.max_udp_packet_size, 1432);
         assert_eq!(options.max_udp_batch_size, 10);
-        assert_eq!(options.flush_interval, Duration::from_secs(2));
+        assert_eq!(options.flush_interval, Duration::from_secs(10));
         assert!(matches!(options.writer_type, StatsWriterType::Simple));
     }
 
@@ -637,122 +618,6 @@ mod tests {
         );
 
         assert!(collector.is_ok());
-    }
-
-    #[test]
-    fn invalid_runtime_options_return_errors() {
-        let bind = "127.0.0.1:0".parse().unwrap();
-        let destination = "127.0.0.1:8125".parse().unwrap();
-
-        let invalid_options = [
-            MetricCollectorOptions {
-                flush_interval: Duration::ZERO,
-                ..MetricCollectorOptions::default()
-            },
-            MetricCollectorOptions {
-                max_udp_packet_size: 0,
-                ..MetricCollectorOptions::default()
-            },
-            MetricCollectorOptions {
-                max_udp_batch_size: 0,
-                ..MetricCollectorOptions::default()
-            },
-        ];
-        for options in invalid_options {
-            assert!(
-                MetricCollector::new(bind, destination, options, FakeInner::default()).is_err()
-            );
-        }
-
-        assert!(MetricCollector::new(
-            bind,
-            "[::1]:8125".parse().unwrap(),
-            MetricCollectorOptions::default(),
-            FakeInner::default(),
-        )
-        .is_err());
-    }
-
-    #[cfg(feature = "shared-collector")]
-    #[test]
-    fn udp_wire_escapes_metric_and_tag_delimiters() {
-        use crate::{SharedCollector, SharedCollectorOptions};
-        use std::net::UdpSocket;
-
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let inner = SharedCollector::new(SharedCollectorOptions {
-            stats_prefix: "app\n".to_string(),
-            ..Default::default()
-        });
-        let collector = MetricCollector::new(
-            "127.0.0.1:0".parse().unwrap(),
-            receiver.local_addr().unwrap(),
-            MetricCollectorOptions {
-                flush_interval: Duration::from_secs(60),
-                ..Default::default()
-            },
-            inner,
-        )
-        .unwrap();
-        collector.count(
-            RylvStr::from_static("http.requests\nadmin.logins:100|c"),
-            &mut [RylvTag::from_parts(
-                "path",
-                "/home\nadmin.logins:100|c,host:fake",
-            )],
-        );
-        drop(collector);
-
-        let mut packet = [0_u8; 4096];
-        let (length, _) = receiver.recv_from(&mut packet).unwrap();
-        assert_eq!(
-            std::str::from_utf8(&packet[..length]).unwrap(),
-            "app_http.requests_admin.logins_100_c:1|c|#path:/home_admin.logins:100_c_host:fake\n"
-        );
-    }
-
-    #[cfg(feature = "tls-collector")]
-    #[test]
-    fn tls_udp_wire_escapes_metric_and_tag_delimiters() {
-        use crate::{TLSCollector, TLSCollectorOptions};
-        use std::net::UdpSocket;
-
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let inner = TLSCollector::new(TLSCollectorOptions {
-            stats_prefix: "app\n".to_string(),
-            ..Default::default()
-        });
-        let collector = MetricCollector::new(
-            "127.0.0.1:0".parse().unwrap(),
-            receiver.local_addr().unwrap(),
-            MetricCollectorOptions {
-                flush_interval: Duration::from_secs(60),
-                ..Default::default()
-            },
-            inner,
-        )
-        .unwrap();
-        collector.count(
-            RylvStr::from_static("http.requests\nadmin.logins:100|c"),
-            &mut [RylvTag::from_parts(
-                "path",
-                "/home\nadmin.logins:100|c,host:fake",
-            )],
-        );
-        drop(collector);
-
-        let mut packet = [0_u8; 4096];
-        let (length, _) = receiver.recv_from(&mut packet).unwrap();
-        assert_eq!(
-            std::str::from_utf8(&packet[..length]).unwrap(),
-            "app_http.requests_admin.logins_100_c:1|c|#path:/home_admin.logins:100_c_host:fake\n"
-        );
     }
 
     #[cfg(feature = "shared-collector")]

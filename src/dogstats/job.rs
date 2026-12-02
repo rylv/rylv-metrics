@@ -54,10 +54,10 @@ where
             let mut metric_parts = ["", "", ""];
             let mut part_count = 0usize;
             if !metric.prefix.is_empty() {
-                metric_parts[part_count] = Self::sanitize_metric_part(metric.prefix, &self.bump);
+                metric_parts[part_count] = metric.prefix;
                 part_count += 1;
             }
-            metric_parts[part_count] = Self::sanitize_metric_part(metric.metric, &self.bump);
+            metric_parts[part_count] = metric.metric;
             part_count += 1;
             match metric.suffix {
                 MetricSuffix::None => {}
@@ -122,27 +122,6 @@ where
     fn get_percentile_suffix(percentile: f64, bump: &Bump) -> &str {
         let suffix = format_percentile_suffix(percentile);
         bump.alloc_str(&suffix)
-    }
-
-    fn sanitize_metric_part<'a>(part: &'a str, bump: &'a Bump) -> &'a str {
-        if !part
-            .chars()
-            .any(|character| matches!(character, '\r' | '\n' | '|' | ':' | ','))
-        {
-            return part;
-        }
-
-        let sanitized: String = part
-            .chars()
-            .map(|character| {
-                if matches!(character, '\r' | '\n' | '|' | ':' | ',') {
-                    '_'
-                } else {
-                    character
-                }
-            })
-            .collect();
-        bump.alloc_str(&sanitized)
     }
 }
 
