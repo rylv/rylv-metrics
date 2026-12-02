@@ -1,7 +1,8 @@
 use super::histogram_config::{HistogramBaseMetric, HistogramBaseMetrics};
 use super::slice_utils::equal_slice;
 use super::sorted_tags::{
-    metric_tags_fingerprint, metric_tags_fingerprint_from_tags, next_metric_id, SortedTags,
+    metric_tags_fingerprint, metric_tags_fingerprint_from_tags, next_metric_id, unique_sorted_tags,
+    SortedTags,
 };
 use super::RylvStr;
 use crate::{DefaultMetricHasher, PreparedMetric, RylvTag};
@@ -66,11 +67,10 @@ impl<S: BuildHasher + Clone> PartialEq for AggregatorEntryKey<S> {
         let m1 = self.metric.as_ref().as_bytes();
         let m2 = other.metric.as_ref().as_bytes();
 
-        self.id == other.id
-            || self.hash == other.hash
-                && self.fingerprint == other.fingerprint
-                && equal_slice(m1, m2)
-                && self.tags == other.tags
+        self.hash == other.hash
+            && self.fingerprint == other.fingerprint
+            && equal_slice(m1, m2)
+            && self.tags == other.tags
     }
 }
 
@@ -115,7 +115,7 @@ impl LookupKey<'_> {
 
     fn compare_tags_joined(&self, joined_tags: &str, tag_count: usize) -> bool {
         let compare = self.tags;
-        if tag_count != compare.len() {
+        if tag_count != unique_sorted_tags(compare).count() {
             return false;
         }
         if joined_tags.len() != Self::joined_tags_len(compare) {
@@ -127,8 +127,8 @@ impl LookupKey<'_> {
 
         let joined = joined_tags.as_bytes();
         let mut offset = 0usize;
-        let last_index = compare.len() - 1;
-        for (index, tag) in compare.iter().enumerate() {
+        let mut tags = unique_sorted_tags(compare).peekable();
+        while let Some(tag) = tags.next() {
             match tag {
                 RylvTag::Full(t) => {
                     if !Self::compare_advance_offset(joined, &mut offset, t.as_ref().as_bytes()) {
@@ -148,7 +148,7 @@ impl LookupKey<'_> {
                 }
             }
 
-            if index < last_index {
+            if tags.peek().is_some() {
                 if offset >= joined.len() || joined[offset] != b',' {
                     return false;
                 }
@@ -169,10 +169,11 @@ impl LookupKey<'_> {
     }
 
     fn joined_tags_len(tags: &[RylvTag<'_>]) -> usize {
-        if tags.is_empty() {
-            return 0;
-        }
-        tags.iter().map(super::RylvTag::len).sum::<usize>() + tags.len() - 1
+        let unique_count = unique_sorted_tags(tags).count();
+        unique_sorted_tags(tags)
+            .map(super::RylvTag::len)
+            .sum::<usize>()
+            + unique_count.saturating_sub(1)
     }
 }
 
@@ -211,12 +212,23 @@ pub struct HistogramWrapper {
     pub pool_id: usize,
     pub min: u64,
     pub max: u64,
+    pub sum: u128,
     pub histogram: Histogram<u64>,
     pub percentiles: Arc<[f64]>,
     pub emit_base_metrics: HistogramBaseMetrics,
 }
 
 impl HistogramWrapper {
+    /// The exact recorded sum avoids HDR bucket rounding in the emitted mean.
+    pub fn mean(&self) -> f64 {
+        // DogStatsD gauges are floating point; conversion can round only for
+        // very large accumulated sums.
+        #[allow(clippy::cast_precision_loss)]
+        {
+            self.sum as f64 / self.histogram.len() as f64
+        }
+    }
+
     pub const fn emits(&self, metric: HistogramBaseMetric) -> bool {
         self.emit_base_metrics.contains(metric)
     }
@@ -224,6 +236,7 @@ impl HistogramWrapper {
     pub fn reset(&mut self) {
         self.min = u64::MAX;
         self.max = u64::MIN;
+        self.sum = 0;
         self.histogram.reset();
     }
 
@@ -234,6 +247,7 @@ impl HistogramWrapper {
         self.histogram.record(value)?;
         self.min = min(self.min, value);
         self.max = max(self.max, value);
+        self.sum += u128::from(value);
         Ok(())
     }
 }
@@ -323,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregator_entry_key_equality_uses_id_or_full_signature() {
+    fn aggregator_entry_key_equality_uses_full_signature() {
         let same_id_left = AggregatorEntryKey {
             metric: RylvStr::from_static("left"),
             tags: sorted_tags(&["a:1"]),
@@ -338,7 +352,7 @@ mod tests {
             fingerprint: 11,
             id: 99,
         };
-        assert!(same_id_left == same_id_right);
+        assert!(same_id_left != same_id_right);
 
         let signature_left = AggregatorEntryKey {
             metric: RylvStr::from_static("metric"),
@@ -456,6 +470,7 @@ mod tests {
             pool_id: 0,
             min: u64::MAX,
             max: u64::MIN,
+            sum: 0,
             histogram: Histogram::new_with_bounds(1, 1_000, 3).unwrap(),
             percentiles: Arc::from([0.95_f64]),
             emit_base_metrics: HistogramBaseMetrics::from([
@@ -470,6 +485,7 @@ mod tests {
         wrapper.record(84).unwrap();
         assert_eq!(wrapper.min, 42);
         assert_eq!(wrapper.max, 84);
+        assert_eq!(wrapper.sum, 126);
         assert_eq!(wrapper.histogram.len(), 2);
 
         wrapper.reset();

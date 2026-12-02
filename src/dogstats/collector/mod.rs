@@ -144,8 +144,8 @@ pub trait MetricCollectorTrait {
 
     /// Records a timing value for duration tracking.
     ///
-    /// Timings are aggregated client-side identically to histograms, but emitted
-    /// with the `DogStatsD` `ms` metric type instead of gauge.
+    /// Timings are aggregated client-side identically to histograms. Their
+    /// derived values are sent as gauges to avoid server-side reaggregation.
     ///
     /// **Note:** The `tags` slice is sorted in-place for consistent aggregation keys.
     ///
@@ -421,6 +421,6 @@ pub enum MetricKind {
     GaugeAvg,
     /// Gauge metric (`|g`), last recorded value wins.
     Gauge,
-    /// Timing metric (`|ms`).
+    /// Derived timing aggregate (serialized as `|g`).
     Timing,
 }

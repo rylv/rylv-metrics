@@ -6,7 +6,7 @@ A high-performance DogStatsD metrics client for Rust with support for client-sid
 
 ## Features
 
-- **High Performance**: Lock-free data structures and optimized UDP batching
+- **High Performance**: Sharded aggregation and optimized UDP batching
 - **Client-Side Aggregation**: Reduces network overhead by aggregating metrics before sending
 - **Multiple Writer Backends**:
   - `Simple`: Standard UDP writer (all platforms)
@@ -53,7 +53,7 @@ fn main() {
     let options = MetricCollectorOptions {
         max_udp_packet_size: 1432,
         max_udp_batch_size: 10,
-        flush_interval: Duration::from_secs(10),
+        flush_interval: Duration::from_secs(2),
         writer_type: rylv_metrics::DEFAULT_STATS_WRITER_TYPE,
         ..Default::default()
     };
@@ -106,6 +106,10 @@ collector.count_add_sorted(RylvStr::from_static("requests.total"), 1, &tags);
 ```
 
 `prepare_sorted_tags` resolves and sorts the tags once, so `tags` can be reused across metric calls. A `(key, value)` tuple also converts to `RylvTag` when both parts convert to `RylvStr`. For two static parts, use `RylvTag::from_static_compound("env", "prod")`.
+
+On the wire, newline, carriage return, pipe and comma characters inside tag
+parts are replaced with underscores. Metric names and prefixes also replace
+those characters and colons with underscores.
 
 ### Typed tags
 
@@ -176,6 +180,12 @@ histogram!(collector, "response.time", 150, "service:api");
 
 You can configure per-metric or default histogram behavior with `HistogramConfig`
 (significant figures, percentile list, and base metric toggles).
+The default accepted range is `1..=1_000_000`; values outside that range return
+an error. Use `HistogramConfig::with_bounds` when a metric needs a wider range.
+Each histogram pool retains at most 100 unused histograms after a drain.
+
+`timing` computes the same aggregates as `histogram` and sends the derived
+values as gauges. It does not send raw `|ms` values for server-side aggregation.
 
 ### Counter
 
@@ -226,6 +236,9 @@ impl StatsWriterTrait for MyWriter {
 
 // Use with StatsWriterType::Custom(Box::new(MyWriter { ... }))
 ```
+
+When serializing frames in a custom writer, encode `MetricKind::Timing` as
+`|g`: its value is already a client-side aggregate.
 
 ## Shared Collector
 

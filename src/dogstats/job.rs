@@ -1,7 +1,7 @@
 use crate::dogstats::collector::{
     DrainMetricCollectorTrait, MetricDrain, MetricSuffix, MetricValue,
 };
-use crate::dogstats::format::format_value;
+use crate::dogstats::format::{format_percentile_suffix, format_value};
 use crate::dogstats::writer::StatsWriterHolder;
 use crate::MetricResult;
 
@@ -54,10 +54,10 @@ where
             let mut metric_parts = ["", "", ""];
             let mut part_count = 0usize;
             if !metric.prefix.is_empty() {
-                metric_parts[part_count] = metric.prefix;
+                metric_parts[part_count] = Self::sanitize_metric_part(metric.prefix, &self.bump);
                 part_count += 1;
             }
-            metric_parts[part_count] = metric.metric;
+            metric_parts[part_count] = Self::sanitize_metric_part(metric.metric, &self.bump);
             part_count += 1;
             match metric.suffix {
                 MetricSuffix::None => {}
@@ -120,18 +120,29 @@ where
     }
 
     fn get_percentile_suffix(percentile: f64, bump: &Bump) -> &str {
-        let mut percentile_number = (percentile * 100.0).to_string();
-        if percentile_number.contains('.') {
-            while percentile_number.ends_with('0') {
-                percentile_number.pop();
-            }
-            if percentile_number.ends_with('.') {
-                percentile_number.pop();
-            }
+        let suffix = format_percentile_suffix(percentile);
+        bump.alloc_str(&suffix)
+    }
+
+    fn sanitize_metric_part<'a>(part: &'a str, bump: &'a Bump) -> &'a str {
+        if !part
+            .chars()
+            .any(|character| matches!(character, '\r' | '\n' | '|' | ':' | ','))
+        {
+            return part;
         }
 
-        let suffix = format!(".{percentile_number}percentile");
-        bump.alloc_str(&suffix)
+        let sanitized: String = part
+            .chars()
+            .map(|character| {
+                if matches!(character, '\r' | '\n' | '|' | ':' | ',') {
+                    '_'
+                } else {
+                    character
+                }
+            })
+            .collect();
+        bump.alloc_str(&sanitized)
     }
 }
 

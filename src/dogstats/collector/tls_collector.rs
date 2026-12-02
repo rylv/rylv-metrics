@@ -16,6 +16,7 @@ use crate::{DefaultMetricHasher, MetricResult};
 use std::cmp::{max, min};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::{DrainMetricCollectorTrait, MetricCollectorTrait, MetricDrain};
@@ -28,6 +29,13 @@ use thread_local::ThreadLocal;
 use tracing::error;
 
 const MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL: Option<usize> = Some(100);
+const MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaugeLastState {
+    sequence: u64,
+    value: i64,
+}
 
 #[derive(Clone, Copy, Default)]
 struct GaugeStateHb {
@@ -56,7 +64,7 @@ where
     timings: HashTable<(AggregatorEntryKey<S>, HistogramWrapper)>,
     count: HashTable<(AggregatorEntryKey<S>, i64)>,
     gauge: HashTable<(AggregatorEntryKey<S>, GaugeStateHb)>,
-    gauge_last: HashTable<(AggregatorEntryKey<S>, Option<i64>)>,
+    gauge_last: HashTable<(AggregatorEntryKey<S>, Option<GaugeLastState>)>,
     pool_histograms: Vec<Vec<HistogramWrapper>>,
 }
 
@@ -162,12 +170,23 @@ fn new_histogram_wrapper(
             histogram,
             min: u64::MAX,
             max: u64::MIN,
+            sum: 0,
             percentiles,
             emit_base_metrics,
         });
     }
 
     None
+}
+
+fn recycle_local_histogram(
+    pool_histograms: &mut [Vec<HistogramWrapper>],
+    histogram: HistogramWrapper,
+) {
+    let pool = &mut pool_histograms[histogram.pool_id];
+    if pool.len() < MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL {
+        pool.push(histogram);
+    }
 }
 
 fn get_histogram_from_pool_config(
@@ -228,7 +247,7 @@ where
     timings: HashTable<(AggregatorEntryKey<S>, HistogramWrapper)>,
     count: HashTable<(AggregatorEntryKey<S>, i64)>,
     gauge: HashTable<(AggregatorEntryKey<S>, GaugeStateHb)>,
-    gauge_last: HashTable<(AggregatorEntryKey<S>, Option<i64>)>,
+    gauge_last: HashTable<(AggregatorEntryKey<S>, Option<GaugeLastState>)>,
     pool_histograms: Vec<Vec<HistogramWrapper>>,
     key_to_remove: Vec<(DrainStage, RemoveKey)>,
 }
@@ -278,6 +297,7 @@ where
     stats_prefix: String,
     buffers: ThreadLocal<CachePadded<Mutex<LocalAggregatorHb<S>>>>,
     hasher_builder: S,
+    collector_id: u64,
     pool_count: usize,
     histogram_configs: HashMap<String, ResolvedHistogramConfig, S>,
     pool_specs: Arc<[HistogramPoolSpec]>,
@@ -286,6 +306,7 @@ where
     recycled_global_aggregators: Mutex<Vec<GlobalAggregatorHb<S>>>,
     recycled_local_aggregators: Mutex<Vec<LocalAggregatorHb<S>>>,
     recycled_remove_keys: Mutex<Vec<Vec<RemoveKey>>>,
+    next_gauge_sequence: AtomicU64,
 }
 
 impl<S> TLSCollector<S>
@@ -318,9 +339,11 @@ where
             histogram_configs,
             default_histogram_config,
             hasher_builder: options.hasher_builder,
+            collector_id: crate::dogstats::sorted_tags::next_collector_id(),
             recycled_global_aggregators: Mutex::new(Vec::new()),
             recycled_local_aggregators: Mutex::new(Vec::new()),
             recycled_remove_keys: Mutex::new(Vec::new()),
+            next_gauge_sequence: AtomicU64::new(0),
         }
     }
 
@@ -444,7 +467,7 @@ where
                             // The value was rejected: the wrapper stays
                             // empty, so it is recycled instead of being
                             // inserted into the table.
-                            split.pool_histograms[histogram.pool_id].push(histogram);
+                            recycle_local_histogram(split.pool_histograms, histogram);
                         }
                         result
                     },
@@ -495,7 +518,7 @@ where
                                     // The value was rejected: the wrapper stays
                                     // empty, so it is recycled instead of being
                                     // inserted into the table.
-                                    split.pool_histograms[histogram.pool_id].push(histogram);
+                                    recycle_local_histogram(split.pool_histograms, histogram);
                                 }
                                 result
                             })
@@ -544,7 +567,7 @@ where
                             // The value was rejected: the wrapper stays empty,
                             // so it is recycled instead of being inserted into
                             // the table.
-                            split.pool_histograms[histogram.pool_id].push(histogram);
+                            recycle_local_histogram(split.pool_histograms, histogram);
                         }
                         result
                     },
@@ -602,7 +625,7 @@ where
                                     // The value was rejected: the wrapper stays
                                     // empty, so it is recycled instead of being
                                     // inserted into the table.
-                                    split.pool_histograms[histogram.pool_id].push(histogram);
+                                    recycle_local_histogram(split.pool_histograms, histogram);
                                 }
                                 result
                             })
@@ -653,7 +676,7 @@ where
                                     // The value was rejected: the wrapper stays
                                     // empty, so it is recycled instead of being
                                     // inserted into the table.
-                                    split.pool_histograms[histogram.pool_id].push(histogram);
+                                    recycle_local_histogram(split.pool_histograms, histogram);
                                 }
                                 result
                             })
@@ -702,7 +725,7 @@ where
                             // The value was rejected: the wrapper stays empty,
                             // so it is recycled instead of being inserted into
                             // the table.
-                            split.pool_histograms[histogram.pool_id].push(histogram);
+                            recycle_local_histogram(split.pool_histograms, histogram);
                         }
                         result
                     },
@@ -912,6 +935,10 @@ where
         let lookup = build_lookup_key(metric, tags, &self.hasher_builder);
         let buffer = self.get_or_create_thread_local_aggregator();
         let mut aggregator = buffer.lock();
+        let state = Some(GaugeLastState {
+            sequence: self.next_gauge_sequence.fetch_add(1, Ordering::Relaxed),
+            value,
+        });
 
         match aggregator.gauge_last.entry(
             lookup.hash,
@@ -919,10 +946,10 @@ where
             |(key, _)| key.hash,
         ) {
             Occupied(mut entry) => {
-                entry.get_mut().1 = Some(value);
+                entry.get_mut().1 = state;
             }
             Vacant(entry) => {
-                entry.insert((lookup.into_key(), Some(value)));
+                entry.insert((lookup.into_key(), state));
             }
         }
     }
@@ -938,6 +965,10 @@ where
 
         let buffer = self.get_or_create_thread_local_aggregator();
         let mut aggregator = buffer.lock();
+        let state = Some(GaugeLastState {
+            sequence: self.next_gauge_sequence.fetch_add(1, Ordering::Relaxed),
+            value,
+        });
 
         match aggregator.gauge_last.entry(
             lookup.hash,
@@ -945,10 +976,10 @@ where
             |(key, _)| key.hash,
         ) {
             Occupied(mut entry) => {
-                entry.get_mut().1 = Some(value);
+                entry.get_mut().1 = state;
             }
             Vacant(entry) => {
-                entry.insert((lookup.into_key(), Some(value)));
+                entry.insert((lookup.into_key(), state));
             }
         }
     }
@@ -956,13 +987,17 @@ where
     fn record_gauge_last_prepared(&self, prepared: &PreparedMetric<S>, value: i64) {
         let buffer = self.get_or_create_thread_local_aggregator();
         let mut aggregator = buffer.lock();
+        let state = Some(GaugeLastState {
+            sequence: self.next_gauge_sequence.fetch_add(1, Ordering::Relaxed),
+            value,
+        });
 
         let entry_id = prepared.prepared_id();
         if let Some((_, gauge)) = aggregator
             .gauge_last
             .find_mut(prepared.hash(), |(key, _)| key.id == entry_id)
         {
-            *gauge = Some(value);
+            *gauge = state;
             return;
         }
         match aggregator.gauge_last.entry(
@@ -971,10 +1006,10 @@ where
             |(key, _)| key.hash,
         ) {
             Occupied(mut entry) => {
-                entry.get_mut().1 = Some(value);
+                entry.get_mut().1 = state;
             }
             Vacant(entry) => {
-                entry.insert((to_agg_entry_key(prepared), Some(value)));
+                entry.insert((to_agg_entry_key(prepared), state));
             }
         }
         drop(aggregator);
@@ -1123,23 +1158,27 @@ where
         value: u64,
         tags: &SortedTags<S>,
     ) -> MetricResult<()> {
-        self.record_histogram_sorted(metric, value, tags)
+        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_histogram_sorted(metric, value, &tags)
             .map_err(histogram_record_error)
     }
 
     #[inline]
     fn count_add_sorted(&self, metric: RylvStr<'_>, value: i64, tags: &SortedTags<S>) {
-        self.record_count_add_sorted(metric, value, tags);
+        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_count_add_sorted(metric, value, &tags);
     }
 
     #[inline]
     fn gauge_avg_sorted(&self, metric: RylvStr<'_>, value: i64, tags: &SortedTags<S>) {
-        self.record_gauge_sorted(metric, value, tags);
+        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_gauge_sorted(metric, value, &tags);
     }
 
     #[inline]
     fn gauge_sorted(&self, metric: RylvStr<'_>, value: i64, tags: &SortedTags<S>) {
-        self.record_gauge_last_sorted(metric, value, tags);
+        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_gauge_last_sorted(metric, value, &tags);
     }
 
     #[inline]
@@ -1149,7 +1188,8 @@ where
         value: u64,
         tags: &SortedTags<S>,
     ) -> MetricResult<()> {
-        self.record_timing_sorted(metric, value, tags)
+        let tags = tags.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_timing_sorted(metric, value, &tags)
             .map_err(histogram_record_error)
     }
 
@@ -1158,7 +1198,7 @@ where
         &self,
         tags: impl IntoIterator<Item = RylvTag<'a>>,
     ) -> SortedTags<Self::Hasher> {
-        SortedTags::new(tags, &self.hasher_builder)
+        SortedTags::new_for_collector(tags, &self.hasher_builder, self.collector_id)
     }
 
     #[cold]
@@ -1168,9 +1208,7 @@ where
         tags: SortedTags<Self::Hasher>,
     ) -> PreparedMetric<Self::Hasher> {
         let metric = metric.into_static();
-        let hash =
-            combine_metric_tags_hash(&self.hasher_builder, metric.as_ref(), tags.tags_hash());
-        PreparedMetric::new(metric, tags, hash)
+        PreparedMetric::new_for_collector(metric, tags, &self.hasher_builder, self.collector_id)
     }
 
     #[inline]
@@ -1179,23 +1217,27 @@ where
         prepared: &PreparedMetric<Self::Hasher>,
         value: u64,
     ) -> MetricResult<()> {
-        self.record_histogram_prepared(prepared, value)
+        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_histogram_prepared(&prepared, value)
             .map_err(histogram_record_error)
     }
 
     #[inline]
     fn count_add_prepared(&self, prepared: &PreparedMetric<Self::Hasher>, value: i64) {
-        self.record_count_add_prepared(prepared, value);
+        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_count_add_prepared(&prepared, value);
     }
 
     #[inline]
     fn gauge_avg_prepared(&self, prepared: &PreparedMetric<Self::Hasher>, value: i64) {
-        self.record_gauge_prepared(prepared, value);
+        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_gauge_prepared(&prepared, value);
     }
 
     #[inline]
     fn gauge_prepared(&self, prepared: &PreparedMetric<Self::Hasher>, value: i64) {
-        self.record_gauge_last_prepared(prepared, value);
+        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_gauge_last_prepared(&prepared, value);
     }
 
     #[inline]
@@ -1204,7 +1246,8 @@ where
         prepared: &PreparedMetric<Self::Hasher>,
         value: u64,
     ) -> MetricResult<()> {
-        self.record_timing_prepared(prepared, value)
+        let prepared = prepared.for_collector(&self.hasher_builder, self.collector_id);
+        self.record_timing_prepared(&prepared, value)
             .map_err(histogram_record_error)
     }
 }
@@ -1506,20 +1549,23 @@ fn merge_local_aggregator_into_global_hashbrown<S>(
     remove_from_table(&mut local.gauge, to_remove);
 
     for (key, value) in &mut local.gauge_last {
-        if value.is_none() {
+        let Some(state) = *value else {
             to_remove.push(key.remove_key());
             continue;
-        }
+        };
 
         match global
             .gauge_last
             .entry(key.hash, |(existing, _)| existing == key, |(k, _)| k.hash)
         {
             Occupied(mut entry) => {
-                entry.get_mut().1 = *value;
+                let current = &mut entry.get_mut().1;
+                if current.is_none_or(|current| current.sequence < state.sequence) {
+                    *current = Some(state);
+                }
             }
             Vacant(entry) => {
-                entry.insert((key.clone(), *value));
+                entry.insert((key.clone(), Some(state)));
             }
         }
 
@@ -1567,10 +1613,12 @@ fn merge_histogram_table_into_global<S>(
         match global_table.entry(key.hash, |(existing, _)| key == existing, |(k, _)| k.hash) {
             Occupied(mut entry) => {
                 let global_histo = &mut entry.get_mut().1;
-                global_histo.min = min(global_histo.min, local_histo.min);
-                global_histo.max = max(global_histo.max, local_histo.max);
                 if let Err(err) = global_histo.histogram.add(&local_histo.histogram) {
                     error!("Fail to merge histogram: {err}");
+                } else {
+                    global_histo.min = min(global_histo.min, local_histo.min);
+                    global_histo.max = max(global_histo.max, local_histo.max);
+                    global_histo.sum += local_histo.sum;
                 }
             }
             Vacant(entry) => {
@@ -1591,7 +1639,7 @@ fn merge_histogram_table_into_global<S>(
     remove_from_table_callback(local_table, to_remove, |histogram_wrapper| {
         let index = histogram_wrapper.pool_id;
         debug_assert!(index < local_pool.len());
-        unsafe { local_pool.get_unchecked_mut(index) }.push(histogram_wrapper);
+        recycle_local_histogram(local_pool, histogram_wrapper);
     });
 }
 
@@ -1635,7 +1683,7 @@ where
     count_iter: Option<hashbrown::hash_table::IterMut<'a, (AggregatorEntryKey<S>, i64)>>,
     gauge_iter: Option<hashbrown::hash_table::IterMut<'a, (AggregatorEntryKey<S>, GaugeStateHb)>>,
     gauge_last_iter:
-        Option<hashbrown::hash_table::IterMut<'a, (AggregatorEntryKey<S>, Option<i64>)>>,
+        Option<hashbrown::hash_table::IterMut<'a, (AggregatorEntryKey<S>, Option<GaugeLastState>)>>,
     histogram_iter:
         Option<hashbrown::hash_table::IterMut<'a, (AggregatorEntryKey<S>, HistogramWrapper)>>,
     timing_iter:
@@ -1700,7 +1748,7 @@ where
                     continue;
                 }
 
-                let (metric, tags) = (key.metric.as_ref(), key.tags.joined_tags());
+                let (metric, tags) = (key.metric.as_ref(), key.tags.wire_tags());
 
                 entry.1 = 0;
                 return Some(MetricFrameRef {
@@ -1732,7 +1780,7 @@ where
 
                 #[allow(clippy::cast_precision_loss)]
                 let value = gauge.sum as f64 / count as f64;
-                let (metric, tags) = (key.metric.as_ref(), key.tags.joined_tags());
+                let (metric, tags) = (key.metric.as_ref(), key.tags.wire_tags());
                 gauge.sum = 0;
                 gauge.count = 0;
 
@@ -1758,19 +1806,19 @@ where
             for entry in iter.by_ref() {
                 let key = &mut entry.0;
                 let gauge_val = &mut entry.1;
-                let Some(value) = gauge_val.take() else {
+                let Some(state) = gauge_val.take() else {
                     self.keys_to_remove.push((self.stage, key.remove_key()));
                     continue;
                 };
 
-                let (metric, tags) = (key.metric.as_ref(), key.tags.joined_tags());
+                let (metric, tags) = (key.metric.as_ref(), key.tags.wire_tags());
 
                 return Some(MetricFrameRef {
                     prefix: self.prefix,
                     metric,
                     suffix: MetricSuffix::None,
                     tags,
-                    value: MetricValue::Int(value),
+                    value: MetricValue::Int(state.value),
                     kind: MetricKind::Gauge,
                 });
             }
@@ -1792,7 +1840,7 @@ where
                     continue;
                 }
 
-                let (metric, tags) = (key.metric.as_ref(), key.tags.joined_tags());
+                let (metric, tags) = (key.metric.as_ref(), key.tags.wire_tags());
 
                 let pending = PendingHistogram {
                     metric,
@@ -1852,7 +1900,7 @@ where
                             metric: pending.metric,
                             suffix: MetricSuffix::Static(".avg"),
                             tags: pending.tags,
-                            value: MetricValue::Float(histo_wrapper.histogram.mean()),
+                            value: MetricValue::Float(histo_wrapper.mean()),
                             kind: MetricKind::Gauge,
                         })
                     } else {
@@ -1872,6 +1920,7 @@ where
                             histo_wrapper
                                 .histogram
                                 .value_at_quantile(percentile)
+                                .clamp(histo_wrapper.min, histo_wrapper.max)
                                 .cast_signed(),
                         ),
                         kind: MetricKind::Gauge,
@@ -1915,7 +1964,7 @@ where
                     continue;
                 }
 
-                let (metric, tags) = (key.metric.as_ref(), key.tags.joined_tags());
+                let (metric, tags) = (key.metric.as_ref(), key.tags.wire_tags());
 
                 let pending = PendingHistogram {
                     metric,
@@ -1975,7 +2024,7 @@ where
                             metric: pending.metric,
                             suffix: MetricSuffix::Static(".avg"),
                             tags: pending.tags,
-                            value: MetricValue::Float(histo_wrapper.histogram.mean()),
+                            value: MetricValue::Float(histo_wrapper.mean()),
                             kind: MetricKind::Timing,
                         })
                     } else {
@@ -1995,6 +2044,7 @@ where
                             histo_wrapper
                                 .histogram
                                 .value_at_quantile(percentile)
+                                .clamp(histo_wrapper.min, histo_wrapper.max)
                                 .cast_signed(),
                         ),
                         kind: MetricKind::Timing,
@@ -2156,15 +2206,15 @@ mod quint_conformance;
 mod tests {
     use super::{
         build_lookup_key, get_histogram_from_pool, get_histogram_from_pool_config,
-        merge_local_aggregator_into_global_hashbrown, GaugeStateHb, GlobalAggregatorHb,
-        LocalAggregatorHb, TLSCollector, TLSCollectorOptions, TLSDrain,
-        MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL,
+        merge_local_aggregator_into_global_hashbrown, recycle_local_histogram, GaugeLastState,
+        GaugeStateHb, GlobalAggregatorHb, LocalAggregatorHb, TLSCollector, TLSCollectorOptions,
+        TLSDrain, MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL, MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
     };
     use crate::dogstats::aggregator::HistogramWrapper;
     use crate::dogstats::collector::{
         DrainMetricCollectorTrait, MetricDrain, MetricKind, MetricSuffix,
     };
-    use crate::dogstats::format::format_value;
+    use crate::dogstats::format::{format_percentile_suffix, format_value};
     use crate::dogstats::histogram_config::{
         resolve_histogram_configs, Bounds, HistogramBaseMetric, HistogramBaseMetrics,
         HistogramConfig,
@@ -2173,19 +2223,11 @@ mod tests {
     use hdrhistogram::Histogram;
     use itoa::Buffer;
     use std::collections::HashMap;
+    use std::sync::mpsc;
     use std::sync::Arc;
 
     fn percentile_suffix(percentile: f64) -> String {
-        let mut percentile_number = (percentile * 100.0).to_string();
-        if percentile_number.contains('.') {
-            while percentile_number.ends_with('0') {
-                percentile_number.pop();
-            }
-            if percentile_number.ends_with('.') {
-                percentile_number.pop();
-            }
-        }
-        format!(".{percentile_number}percentile")
+        format_percentile_suffix(percentile)
     }
 
     fn format_drained_lines(mut drain: impl MetricDrain) -> Vec<String> {
@@ -2205,8 +2247,7 @@ mod tests {
             }
             let metric_type = match frame.kind {
                 MetricKind::Count => "c",
-                MetricKind::GaugeAvg | MetricKind::Gauge => "g",
-                MetricKind::Timing => "ms",
+                MetricKind::GaugeAvg | MetricKind::Gauge | MetricKind::Timing => "g",
             };
             let value = format_value(frame.value, &mut int_buffer, &mut float_buffer);
             if frame.tags.is_empty() {
@@ -2227,6 +2268,104 @@ mod tests {
             .try_begin_drain()
             .expect("tls drain should be available");
         format_drained_lines(drain)
+    }
+
+    #[test]
+    fn foreign_sorted_and_prepared_keys_join_the_local_series() {
+        let source = TLSCollector::new(TLSCollectorOptions::default());
+        let target = TLSCollector::new(TLSCollectorOptions::default());
+        let foreign_tags = source.prepare_sorted_tags([RylvTag::from_static("env:test")]);
+        let local_tags = target.prepare_sorted_tags([RylvTag::from_static("env:test")]);
+        assert_ne!(foreign_tags.tags_hash(), local_tags.tags_hash());
+
+        let foreign_prepared =
+            source.prepare_metric(RylvStr::from_static("cross.count"), foreign_tags.clone());
+        let direct_tags = crate::SortedTags::new(
+            [RylvTag::from_static("env:test")],
+            &std::hash::RandomState::new(),
+        );
+        let direct_prepared = crate::PreparedMetric::new(
+            RylvStr::from_static("cross.count"),
+            foreign_tags.clone(),
+            0,
+        );
+        let rebound_prepared =
+            target.prepare_metric(RylvStr::from_static("cross.count"), foreign_tags.clone());
+        let foreign_gauge_avg = source.prepare_metric(
+            RylvStr::from_static("cross.gauge_avg"),
+            foreign_tags.clone(),
+        );
+        let foreign_gauge =
+            source.prepare_metric(RylvStr::from_static("cross.gauge"), foreign_tags.clone());
+        let foreign_histogram = source.prepare_metric(
+            RylvStr::from_static("cross.histogram"),
+            foreign_tags.clone(),
+        );
+        let foreign_timing =
+            source.prepare_metric(RylvStr::from_static("cross.timing"), foreign_tags.clone());
+
+        target.count(
+            RylvStr::from_static("cross.count"),
+            &mut [RylvTag::from_static("env:test")],
+        );
+        target.count_add_sorted(RylvStr::from_static("cross.count"), 2, &foreign_tags);
+        target.count_add_sorted(RylvStr::from_static("cross.count"), 5, &direct_tags);
+        target.count_add_prepared(&foreign_prepared, 3);
+        target.count_add_prepared(&direct_prepared, 5);
+        target.count_add_prepared(&rebound_prepared, 4);
+        target.gauge_avg(
+            RylvStr::from_static("cross.gauge_avg"),
+            10,
+            &mut [RylvTag::from_static("env:test")],
+        );
+        target.gauge_avg_sorted(RylvStr::from_static("cross.gauge_avg"), 20, &foreign_tags);
+        target.gauge_avg_prepared(&foreign_gauge_avg, 30);
+        target.gauge(
+            RylvStr::from_static("cross.gauge"),
+            10,
+            &mut [RylvTag::from_static("env:test")],
+        );
+        target.gauge_sorted(RylvStr::from_static("cross.gauge"), 20, &foreign_tags);
+        target.gauge_prepared(&foreign_gauge, 30);
+        target
+            .histogram(
+                RylvStr::from_static("cross.histogram"),
+                10,
+                &mut [RylvTag::from_static("env:test")],
+            )
+            .unwrap();
+        target
+            .histogram_sorted(RylvStr::from_static("cross.histogram"), 20, &foreign_tags)
+            .unwrap();
+        target.histogram_prepared(&foreign_histogram, 30).unwrap();
+        target
+            .timing(
+                RylvStr::from_static("cross.timing"),
+                10,
+                &mut [RylvTag::from_static("env:test")],
+            )
+            .unwrap();
+        target
+            .timing_sorted(RylvStr::from_static("cross.timing"), 20, &foreign_tags)
+            .unwrap();
+        target.timing_prepared(&foreign_timing, 30).unwrap();
+
+        let lines = drain_metrics_now(&target);
+        assert!(lines.contains(&"cross.count:20|c|#env:test\n".to_string()));
+        assert!(lines.contains(&"cross.gauge_avg:20|g|#env:test\n".to_string()));
+        assert!(lines.contains(&"cross.gauge:30|g|#env:test\n".to_string()));
+        for metric in ["cross.histogram", "cross.timing"] {
+            assert!(lines.contains(&format!("{metric}.count:3|c|#env:test\n")));
+            assert!(lines.contains(&format!("{metric}.min:10|g|#env:test\n")));
+            assert!(lines.contains(&format!("{metric}.max:30|g|#env:test\n")));
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("cross.count:"))
+                .count(),
+            1
+        );
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2469,6 +2608,7 @@ mod tests {
             pool_id: 0,
             min: 10,
             max: 20,
+            sum: 0,
             histogram: Histogram::new_with_bounds(1, u64::MAX, 3).unwrap(),
             percentiles: Arc::from([0.99_f64]),
             emit_base_metrics: HistogramBaseMetrics::NONE,
@@ -2894,6 +3034,87 @@ mod tests {
     }
 
     #[test]
+    fn tls_gauge_last_uses_record_order_across_threads() {
+        let collector = Arc::new(TLSCollector::new(TLSCollectorOptions::default()));
+        let (done_tx, done_rx) = mpsc::channel();
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+
+        let first_collector = Arc::clone(&collector);
+        let first_done = done_tx.clone();
+        let first = std::thread::spawn(move || {
+            while let Ok(value) = first_rx.recv() {
+                first_collector.gauge(RylvStr::from_static("latest"), value, &mut []);
+                first_done.send(()).unwrap();
+            }
+        });
+        let second_collector = Arc::clone(&collector);
+        let second = std::thread::spawn(move || {
+            while let Ok(value) = second_rx.recv() {
+                second_collector.gauge(RylvStr::from_static("latest"), value, &mut []);
+                done_tx.send(()).unwrap();
+            }
+        });
+
+        first_tx.send(2).unwrap();
+        done_rx.recv().unwrap();
+        second_tx.send(1).unwrap();
+        done_rx.recv().unwrap();
+        assert_eq!(drain_metrics_now(&collector), vec!["latest:1|g\n"]);
+
+        second_tx.send(2).unwrap();
+        done_rx.recv().unwrap();
+        first_tx.send(1).unwrap();
+        done_rx.recv().unwrap();
+        assert_eq!(drain_metrics_now(&collector), vec!["latest:1|g\n"]);
+
+        drop(first_tx);
+        drop(second_tx);
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+
+    #[test]
+    fn tls_histogram_mean_and_percentiles_stay_within_observed_values() {
+        let collector = TLSCollector::new(TLSCollectorOptions {
+            default_histogram_config: HistogramConfig::default()
+                .with_bounds(1, 2_000_000)
+                .unwrap(),
+            ..Default::default()
+        });
+        collector
+            .histogram(RylvStr::from_static("sample"), 1_000_001, &mut [])
+            .unwrap();
+        collector
+            .timing(RylvStr::from_static("duration"), 1_000_001, &mut [])
+            .unwrap();
+
+        let lines = drain_metrics_now(&collector);
+        for name in ["sample", "duration"] {
+            for suffix in ["avg", "95percentile", "99percentile", "max"] {
+                assert!(lines.contains(&format!("{name}.{suffix}:1000001|g\n")));
+            }
+        }
+    }
+
+    #[test]
+    fn tls_local_histogram_pool_is_bounded() {
+        let mut pools = vec![Vec::new()];
+        for _ in 0..=MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL {
+            let histogram = super::new_histogram_wrapper(
+                0,
+                crate::SigFig::THREE,
+                Bounds::default(),
+                Arc::from([0.95_f64]),
+                HistogramBaseMetrics::ALL,
+            )
+            .unwrap();
+            recycle_local_histogram(&mut pools, histogram);
+        }
+        assert_eq!(pools[0].len(), MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL);
+    }
+
+    #[test]
     fn tls_gauge_last_without_tags() {
         let collector = TLSCollector::new(TLSCollectorOptions::default());
 
@@ -3097,9 +3318,17 @@ mod tests {
 
         let tags = [RylvTag::from_static("a:1")];
         let lookup = build_lookup_key(RylvStr::from_static("temp"), &tags, &hasher);
-        local
-            .gauge_last
-            .insert_unique(lookup.hash, (lookup.into_key(), Some(42)), |(k, _)| k.hash);
+        local.gauge_last.insert_unique(
+            lookup.hash,
+            (
+                lookup.into_key(),
+                Some(GaugeLastState {
+                    sequence: 7,
+                    value: 42,
+                }),
+            ),
+            |(k, _)| k.hash,
+        );
 
         merge_local_aggregator_into_global_hashbrown(
             &mut local,
@@ -3109,13 +3338,19 @@ mod tests {
         );
 
         let global_val = &global.gauge_last.iter().next().unwrap().1;
-        assert_eq!(*global_val, Some(42));
+        assert_eq!(
+            *global_val,
+            Some(GaugeLastState {
+                sequence: 7,
+                value: 42,
+            })
+        );
         // local should be reset to None
         assert!(local.gauge_last.is_empty() || local.gauge_last.iter().next().unwrap().1.is_none());
     }
 
     #[test]
-    fn tls_timing_emits_ms_metric_kind() {
+    fn tls_timing_emits_gauge_metric_kind() {
         let collector = TLSCollector::new(TLSCollectorOptions {
             stats_prefix: "app.".to_string(),
             ..Default::default()
@@ -3134,15 +3369,15 @@ mod tests {
 
         let lines = drain_metrics_now(&collector);
         assert!(lines.contains(&"app.request.duration.count:2|c|#endpoint:api\n".to_string()));
-        assert!(lines.contains(&"app.request.duration.min:100|ms|#endpoint:api\n".to_string()));
-        assert!(lines.contains(&"app.request.duration.max:200|ms|#endpoint:api\n".to_string()));
+        assert!(lines.contains(&"app.request.duration.min:100|g|#endpoint:api\n".to_string()));
+        assert!(lines.contains(&"app.request.duration.max:200|g|#endpoint:api\n".to_string()));
         assert!(
-            lines.contains(&"app.request.duration.95percentile:200|ms|#endpoint:api\n".to_string())
+            lines.contains(&"app.request.duration.95percentile:200|g|#endpoint:api\n".to_string())
         );
         assert!(
-            lines.contains(&"app.request.duration.99percentile:200|ms|#endpoint:api\n".to_string())
+            lines.contains(&"app.request.duration.99percentile:200|g|#endpoint:api\n".to_string())
         );
-        assert!(lines.contains(&"app.request.duration.avg:150|ms|#endpoint:api\n".to_string()));
+        assert!(lines.contains(&"app.request.duration.avg:150|g|#endpoint:api\n".to_string()));
     }
 
     #[test]
@@ -3153,8 +3388,8 @@ mod tests {
 
         let lines = drain_metrics_now(&collector);
         assert!(lines.contains(&"db.query.count:1|c\n".to_string()));
-        assert!(lines.contains(&"db.query.min:42|ms\n".to_string()));
-        assert!(lines.contains(&"db.query.max:42|ms\n".to_string()));
+        assert!(lines.contains(&"db.query.min:42|g\n".to_string()));
+        assert!(lines.contains(&"db.query.max:42|g\n".to_string()));
     }
 
     #[test]
@@ -3173,8 +3408,8 @@ mod tests {
 
         let lines = drain_metrics_now(&collector);
         assert!(lines.contains(&"s.duration.count:2|c|#a:1,b:2\n".to_string()));
-        assert!(lines.contains(&"s.duration.min:40|ms|#a:1,b:2\n".to_string()));
-        assert!(lines.contains(&"s.duration.max:60|ms|#a:1,b:2\n".to_string()));
+        assert!(lines.contains(&"s.duration.min:40|g|#a:1,b:2\n".to_string()));
+        assert!(lines.contains(&"s.duration.max:60|g|#a:1,b:2\n".to_string()));
     }
 
     #[test]
@@ -3194,7 +3429,7 @@ mod tests {
 
         let lines = drain_metrics_now(&collector);
         assert!(lines.contains(&"latency.min:100|g|#a:1\n".to_string()));
-        assert!(lines.contains(&"latency.min:200|ms|#a:1\n".to_string()));
+        assert!(lines.contains(&"latency.min:200|g|#a:1\n".to_string()));
     }
 
     #[test]
@@ -3222,12 +3457,12 @@ mod tests {
         assert_eq!(
             lines,
             &[
-                "ref.duration.95percentile:60|ms|#a:1,b:2\n".to_string(),
-                "ref.duration.99percentile:60|ms|#a:1,b:2\n".to_string(),
-                "ref.duration.avg:50|ms|#a:1,b:2\n".to_string(),
+                "ref.duration.95percentile:60|g|#a:1,b:2\n".to_string(),
+                "ref.duration.99percentile:60|g|#a:1,b:2\n".to_string(),
+                "ref.duration.avg:50|g|#a:1,b:2\n".to_string(),
                 "ref.duration.count:2|c|#a:1,b:2\n".to_string(),
-                "ref.duration.max:60|ms|#a:1,b:2\n".to_string(),
-                "ref.duration.min:40|ms|#a:1,b:2\n".to_string(),
+                "ref.duration.max:60|g|#a:1,b:2\n".to_string(),
+                "ref.duration.min:40|g|#a:1,b:2\n".to_string(),
             ]
         );
     }
@@ -3249,12 +3484,12 @@ mod tests {
         assert_eq!(
             drain_metrics_now(&collector),
             vec![
-                "tls.duration.95percentile:60|ms|#a:1,b:2\n".to_string(),
-                "tls.duration.99percentile:60|ms|#a:1,b:2\n".to_string(),
-                "tls.duration.avg:50|ms|#a:1,b:2\n".to_string(),
+                "tls.duration.95percentile:60|g|#a:1,b:2\n".to_string(),
+                "tls.duration.99percentile:60|g|#a:1,b:2\n".to_string(),
+                "tls.duration.avg:50|g|#a:1,b:2\n".to_string(),
                 "tls.duration.count:2|c|#a:1,b:2\n".to_string(),
-                "tls.duration.max:60|ms|#a:1,b:2\n".to_string(),
-                "tls.duration.min:40|ms|#a:1,b:2\n".to_string(),
+                "tls.duration.max:60|g|#a:1,b:2\n".to_string(),
+                "tls.duration.min:40|g|#a:1,b:2\n".to_string(),
             ]
         );
         assert_eq!(drain_metrics_now(&collector), Vec::<String>::new());
@@ -3479,7 +3714,7 @@ mod tests {
         let lines = drain_metrics_now(&collector);
         assert!(lines.iter().any(|l| l.contains("cnt")));
         assert!(lines.iter().any(|l| l.contains("lww") && l.contains("|g")));
-        assert!(lines.iter().any(|l| l.contains("dur") && l.contains("|ms")));
+        assert!(lines.iter().any(|l| l.contains("dur") && l.contains("|g")));
         assert!(lines.iter().any(|l| l.contains("lat_s")));
         assert!(lines.iter().any(|l| l.contains("cnt_s")));
         assert!(lines.iter().any(|l| l.contains("gavg_s")));

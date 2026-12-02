@@ -143,10 +143,9 @@ impl Default for Bounds {
     fn default() -> Self {
         Self {
             min: 1,
-            // Emitted histogram series are integers (`i64`), so the default
-            // upper bound cannot exceed `i64::MAX`; larger values are rejected
-            // at record time as over-max.
-            max: i64::MAX as u64,
+            // Keep the default histogram compact. A wider range can be
+            // requested explicitly with HistogramConfig::with_bounds.
+            max: 1_000_000,
         }
     }
 }
@@ -161,6 +160,8 @@ impl HistogramConfig {
     }
 
     /// Creates a new histogram configuration with the given significant figures and percentiles.
+    /// The default recording range is 1 through 1,000,000 inclusive. Use
+    /// [`Self::with_bounds`] to record larger values.
     ///
     /// # Errors
     /// Returns an error if any percentile is NaN/inf or outside `[0.0, 1.0)`.
@@ -401,6 +402,22 @@ mod tests {
         assert!(Bounds::new(1, i64::MAX as u64).is_ok());
         assert!(Bounds::new(1, i64::MAX as u64 + 1).is_err());
         assert!(Bounds::new(1, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn default_bounds_limit_histogram_allocation() {
+        let bounds = Bounds::default();
+        assert_eq!(bounds.min(), 1);
+        assert_eq!(bounds.max(), 1_000_000);
+
+        let mut histogram = hdrhistogram::Histogram::<u64>::new_with_bounds(
+            bounds.min(),
+            bounds.max(),
+            SigFig::default().value(),
+        )
+        .unwrap();
+        assert!(histogram.record(1_000_000).is_ok());
+        assert!(histogram.record(2_000_000).is_err());
     }
 
     #[test]

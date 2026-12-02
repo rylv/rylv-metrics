@@ -11,8 +11,8 @@
 //!   aggregation state unchanged.
 
 use rylv_metrics::{
-    DrainMetricCollectorTrait, MetricCollectorTrait, MetricDrain, MetricFrameRef, MetricKind,
-    MetricSuffix, RylvStr, SharedCollector, SharedCollectorOptions, SigFig,
+    DrainMetricCollectorTrait, HistogramConfig, MetricCollectorTrait, MetricDrain, MetricFrameRef,
+    MetricKind, MetricSuffix, RylvStr, SharedCollector, SharedCollectorOptions, SigFig,
 };
 
 fn drain_lines(collector: &SharedCollector) -> Vec<String> {
@@ -233,10 +233,13 @@ fn rejected_timing_value_leaves_extremes_untouched() {
 
 #[test]
 fn histogram_value_above_i64_max_is_rejected() {
-    // Emitted histogram series are integers (`i64`), so the default upper
-    // bound is `i64::MAX`: a value above it is rejected as over-max instead of
-    // being reinterpreted as a negative integer on drain.
-    let collector = SharedCollector::default();
+    // Use an explicit wide range to exercise the i64 emission boundary.
+    let collector = SharedCollector::new(SharedCollectorOptions {
+        default_histogram_config: HistogramConfig::default()
+            .with_bounds(1, i64::MAX as u64)
+            .unwrap(),
+        ..Default::default()
+    });
 
     assert!(
         collector

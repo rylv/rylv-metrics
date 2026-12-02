@@ -1,5 +1,6 @@
 use crate::dogstats::slice_utils::equal_slice;
 use crate::dogstats::{resolve_tags, RylvStr, RylvTag};
+use std::borrow::Cow;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +41,7 @@ pub fn metric_tags_fingerprint_from_tags(metric: &str, tags: &[RylvTag<'_>]) -> 
     hash ^= u64::from(b'|');
     hash = hash.wrapping_mul(PRIME);
 
-    let mut iter = tags.iter();
+    let mut iter = unique_sorted_tags(tags);
     if let Some(tag) = iter.next() {
         hash = hash_tag::<PRIME>(hash, tag);
     }
@@ -79,12 +80,20 @@ fn hash_tag<const PRIME: u64>(mut hash: u64, tag: &RylvTag) -> u64 {
     hash
 }
 
+pub fn unique_sorted_tags<'a, 't>(
+    tags: &'a [RylvTag<'t>],
+) -> impl Iterator<Item = &'a RylvTag<'t>> + 'a {
+    tags.iter()
+        .enumerate()
+        .filter_map(|(index, tag)| (index == 0 || tag != &tags[index - 1]).then_some(tag))
+}
+
 /// Compute a hash over a sorted tag slice.
 #[must_use]
 #[inline]
 pub fn hash_tags<S: BuildHasher>(hasher_builder: &S, tags: &[RylvTag<'_>]) -> u64 {
     let mut hasher = hasher_builder.build_hasher();
-    for tag in tags {
+    for tag in unique_sorted_tags(tags) {
         hash_resolved_tag(&mut hasher, tag);
     }
     hasher.finish()
@@ -167,13 +176,18 @@ pub fn combine_metric_tags_hash<S: BuildHasher>(
 /// Pre-sorted reusable tag set for hot paths.
 ///
 /// Build once and reuse across many metric calls to avoid per-call tag sorting
-/// and hashing. The tags hash is precomputed at construction time.
+/// and hashing. The tags hash is precomputed at construction time. Tags prepared
+/// by one collector are rehashed when passed to a different collector. Use the
+/// collector's `prepare_sorted_tags` method for the fastest repeated calls;
+/// directly constructed tags are rehashed on each collector call.
 #[derive(Clone, Debug)]
 pub struct SortedTags<S: BuildHasher + Clone> {
     tags: Box<[RylvTag<'static>]>,
     joined_tags: Arc<str>,
+    wire_tags: Arc<str>,
     tags_hash: u64,
     id: u64,
+    collector_id: u64,
     _hasher: PhantomData<S>,
 }
 
@@ -202,8 +216,10 @@ impl<S: BuildHasher + Clone> SortedTags<S> {
     {
         let mut tags_vec: Vec<RylvTag<'static>> = resolve_tags(tags);
         tags_vec.sort_unstable();
+        tags_vec.dedup();
 
         let joined_tags = build_joined_tags(&tags_vec);
+        let wire_tags = build_wire_tags(&tags_vec, &joined_tags);
 
         let tags_hash = hash_tags(hasher_builder, &tags_vec);
 
@@ -211,24 +227,56 @@ impl<S: BuildHasher + Clone> SortedTags<S> {
             // TODO: Why not leave the vec here, for size reduction?
             tags: tags_vec.into_boxed_slice(),
             joined_tags,
+            wire_tags,
             tags_hash,
             id: next_sorted_tag_id(),
+            collector_id: 0,
             _hasher: PhantomData,
         }
     }
 
+    pub(crate) fn new_for_collector<'a, I>(tags: I, hasher_builder: &S, collector_id: u64) -> Self
+    where
+        I: IntoIterator<Item = RylvTag<'a>>,
+    {
+        let mut sorted = Self::new(tags, hasher_builder);
+        sorted.collector_id = collector_id;
+        sorted
+    }
+
     /// Builds `SortedTags` from already-sorted tags and a precomputed tags hash.
     pub(crate) fn from_sorted_tags_with_hash(tags: &[RylvTag<'_>], tags_hash: u64) -> Self {
-        let tags_vec: Vec<RylvTag<'static>> = resolve_tags(tags.iter().cloned());
+        let mut tags_vec: Vec<RylvTag<'static>> = resolve_tags(tags.iter().cloned());
+        tags_vec.dedup();
         let joined_tags = build_joined_tags(&tags_vec);
+        let wire_tags = build_wire_tags(&tags_vec, &joined_tags);
 
         Self {
             // TODO: Why not leave the vec here, for size reduction?
             tags: tags_vec.into_boxed_slice(),
             joined_tags,
+            wire_tags,
             tags_hash,
             id: next_sorted_tag_id(),
+            collector_id: 0,
             _hasher: PhantomData,
+        }
+    }
+
+    fn bind_to_collector(&mut self, hasher_builder: &S, collector_id: u64) {
+        if self.collector_id != collector_id {
+            self.tags_hash = hash_tags(hasher_builder, &self.tags);
+            self.collector_id = collector_id;
+        }
+    }
+
+    pub(crate) fn for_collector(&self, hasher_builder: &S, collector_id: u64) -> Cow<'_, Self> {
+        if self.collector_id == collector_id {
+            Cow::Borrowed(self)
+        } else {
+            let mut rebound = self.clone();
+            rebound.bind_to_collector(hasher_builder, collector_id);
+            Cow::Owned(rebound)
         }
     }
 
@@ -244,10 +292,17 @@ impl<S: BuildHasher + Clone> SortedTags<S> {
         &self.tags
     }
 
-    /// Returns pre-joined tags in `DogStatsD` format.
+    /// Returns the unescaped tag representation used for metric identity and comparison.
+    /// Use [`Self::wire_tags`] when serializing tags to `DogStatsD`.
     #[must_use]
     pub fn joined_tags(&self) -> &str {
         &self.joined_tags
+    }
+
+    /// Returns tags with protocol delimiters in each tag escaped for `DogStatsD` output.
+    #[must_use]
+    pub fn wire_tags(&self) -> &str {
+        &self.wire_tags
     }
 
     /// Number of tags.
@@ -281,25 +336,75 @@ fn build_joined_tags(tags_vec: &[RylvTag<'static>]) -> Arc<str> {
     Arc::<str>::from(buffer)
 }
 
+fn build_wire_tags(tags_vec: &[RylvTag<'static>], joined_tags: &Arc<str>) -> Arc<str> {
+    if tags_vec.is_empty() {
+        return Arc::clone(joined_tags);
+    }
+    if !tags_vec.iter().any(|tag| match tag {
+        RylvTag::Full(value) => part_needs_escaping(value.as_ref()),
+        RylvTag::Compound(key, value) => {
+            part_needs_escaping(key.as_ref()) || part_needs_escaping(value.as_ref())
+        }
+    }) {
+        return Arc::clone(joined_tags);
+    }
+
+    let joined_len = tags_vec.iter().map(super::RylvTag::len).sum::<usize>() + tags_vec.len() - 1;
+    let mut buffer = String::with_capacity(joined_len);
+    for (index, tag) in tags_vec.iter().enumerate() {
+        if index != 0 {
+            buffer.push(',');
+        }
+        match tag {
+            RylvTag::Full(value) => push_wire_tag_part(&mut buffer, value.as_ref()),
+            RylvTag::Compound(key, value) => {
+                push_wire_tag_part(&mut buffer, key.as_ref());
+                buffer.push(':');
+                push_wire_tag_part(&mut buffer, value.as_ref());
+            }
+        }
+    }
+    Arc::<str>::from(buffer)
+}
+
+fn part_needs_escaping(part: &str) -> bool {
+    part.bytes()
+        .any(|byte| matches!(byte, b'\r' | b'\n' | b'|' | b','))
+}
+
+fn push_wire_tag_part(buffer: &mut String, part: &str) {
+    for character in part.chars() {
+        if matches!(character, '\r' | '\n' | '|' | ',') {
+            buffer.push('_');
+        } else {
+            buffer.push(character);
+        }
+    }
+}
+
 /// Collector-bound precomputed metric key for hot paths.
 ///
 /// Use collector `prepare_metric(...)` APIs to build this once and then call
-/// `*_prepared` methods to skip per-call hash recomputation.
+/// `*_prepared` methods to skip per-call hash recomputation. A prepared metric
+/// passed to another collector is rehashed for that collector.
 ///
 /// In heavily concurrent workloads:
 /// - `MetricCollector::new(..., TLSCollector::new(TLSCollectorOptions::default()))`: `*_prepared` is typically beneficial.
 /// - `MetricCollector::new(..., SharedCollector::new(SharedCollectorOptions::default()))`: `*_prepared` may add contention on shared state; prefer
 ///   `SortedTags` + `*_sorted` for cross-thread shared collectors.
+#[derive(Clone)]
 pub struct PreparedMetric<S: BuildHasher + Clone> {
     metric: RylvStr<'static>,
     tags: SortedTags<S>,
     hash: u64,
     fingerprint: u64,
     prepared_id: u64,
+    collector_id: u64,
 }
 
 impl<S: BuildHasher + Clone> PreparedMetric<S> {
-    /// Creates a prepared metric key.
+    /// Creates a prepared metric key. Use a collector's `prepare_metric` method
+    /// for repeated calls; directly constructed keys are rehashed on use.
     #[must_use]
     pub fn new(metric: RylvStr<'static>, tags: SortedTags<S>, hash: u64) -> Self {
         let prepared_id = next_metric_id();
@@ -310,6 +415,36 @@ impl<S: BuildHasher + Clone> PreparedMetric<S> {
             hash,
             fingerprint,
             prepared_id,
+            collector_id: 0,
+        }
+    }
+
+    pub(crate) fn new_for_collector(
+        metric: RylvStr<'static>,
+        mut tags: SortedTags<S>,
+        hasher_builder: &S,
+        collector_id: u64,
+    ) -> Self {
+        tags.bind_to_collector(hasher_builder, collector_id);
+        let hash = combine_metric_tags_hash(hasher_builder, metric.as_ref(), tags.tags_hash());
+        let mut prepared = Self::new(metric, tags, hash);
+        prepared.collector_id = collector_id;
+        prepared
+    }
+
+    pub(crate) fn for_collector(&self, hasher_builder: &S, collector_id: u64) -> Cow<'_, Self> {
+        if self.collector_id == collector_id {
+            Cow::Borrowed(self)
+        } else {
+            let mut rebound = self.clone();
+            rebound.tags.bind_to_collector(hasher_builder, collector_id);
+            rebound.hash = combine_metric_tags_hash(
+                hasher_builder,
+                rebound.metric.as_ref(),
+                rebound.tags.tags_hash(),
+            );
+            rebound.collector_id = collector_id;
+            Cow::Owned(rebound)
         }
     }
 
@@ -354,6 +489,11 @@ pub fn next_metric_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+static NEXT_COLLECTOR_ID: AtomicU64 = AtomicU64::new(1);
+pub fn next_collector_id() -> u64 {
+    NEXT_COLLECTOR_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::SortedTags;
@@ -376,6 +516,21 @@ mod tests {
         );
         assert_eq!(tags.joined_tags(), "az:use1,env:prod,service:api");
         assert_eq!(tags.len(), 3);
+    }
+
+    #[test]
+    fn wire_tags_escape_delimiters_inside_each_tag() {
+        let tags = SortedTags::new(
+            [
+                RylvTag::from_parts("path", "/home\nadmin.logins:100|c,host:fake"),
+                RylvTag::from_static("env:prod"),
+            ],
+            &default_hasher(),
+        );
+        assert_eq!(
+            tags.wire_tags(),
+            "env:prod,path:/home_admin.logins:100_c_host:fake"
+        );
     }
 
     #[test]

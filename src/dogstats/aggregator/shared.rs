@@ -2,19 +2,21 @@ use super::{AggregatorEntryKey, HistogramWrapper};
 use crate::dogstats::collector::{GaugeLastState, GaugeState};
 use crate::dogstats::histogram_config::ResolvedHistogramConfig;
 use crate::DefaultMetricHasher;
-use crossbeam::queue::SegQueue;
+use crossbeam::queue::ArrayQueue;
 use dashmap::DashMap;
 use hdrhistogram::Histogram;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::AtomicI64;
 
 impl<S: BuildHasher + Clone> Hash for AggregatorEntryKey<S> {
-    fn hash<H: Hasher>(&self, _state: &mut H) {
-        // SAFETY: DashMap uses the raw hash stored in `AggregatorEntryKey::hash`
-        // via `determine_shard`; this `Hash` impl is never called.
-        unsafe { std::hint::unreachable_unchecked() }
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // The collector uses the precomputed hash for raw DashMap lookups.
+        // Normal map APIs can still call this trait (for example in benchmarks).
+        self.hash.hash(state);
     }
 }
+
+const MAX_RECYCLED_HISTOGRAMS_PER_POOL: usize = 100;
 
 pub struct Aggregator<S = DefaultMetricHasher>
 where
@@ -25,7 +27,7 @@ where
     pub count: DashMap<AggregatorEntryKey<S>, AtomicI64, S>,
     pub gauge: DashMap<AggregatorEntryKey<S>, GaugeState, S>,
     pub gauge_last: DashMap<AggregatorEntryKey<S>, GaugeLastState, S>,
-    pub pool_histograms: Vec<SegQueue<HistogramWrapper>>,
+    pub pool_histograms: Vec<ArrayQueue<HistogramWrapper>>,
 }
 
 impl<S> Aggregator<S>
@@ -39,8 +41,14 @@ where
             count: DashMap::with_hasher(hasher_builder.clone()),
             gauge: DashMap::with_hasher(hasher_builder.clone()),
             gauge_last: DashMap::with_hasher(hasher_builder.clone()),
-            pool_histograms: (0..pool_count).map(|_| SegQueue::new()).collect(),
+            pool_histograms: (0..pool_count)
+                .map(|_| ArrayQueue::new(MAX_RECYCLED_HISTOGRAMS_PER_POOL))
+                .collect(),
         }
+    }
+
+    pub(crate) fn recycle_histogram(&self, histogram: HistogramWrapper) {
+        let _ = self.pool_histograms[histogram.pool_id].push(histogram);
     }
 
     pub(crate) fn get_histogram(
@@ -66,6 +74,7 @@ where
                 histogram: histo,
                 min: u64::MAX,
                 max: u64::MIN,
+                sum: 0,
                 percentiles: config.percentiles().clone(),
                 emit_base_metrics: config.emit_base_metrics(),
             });
@@ -78,11 +87,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::Aggregator;
-    use crate::dogstats::aggregator::HistogramWrapper;
+    use crate::dogstats::aggregator::{AggregatorEntryKey, HistogramWrapper};
     use crate::dogstats::histogram_config::HistogramBaseMetrics;
     use crate::dogstats::histogram_config::{HistogramConfig, ResolvedHistogramConfig};
-    use crate::{HistogramBaseMetric, SigFig};
+    use crate::{HistogramBaseMetric, RylvStr, RylvTag, SigFig, SortedTags};
     use hdrhistogram::Histogram;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;
 
     type TestHasher = std::hash::RandomState;
@@ -126,11 +136,12 @@ mod tests {
             0,
         );
 
-        aggregator.pool_histograms[0].push(HistogramWrapper {
+        aggregator.recycle_histogram(HistogramWrapper {
             pool_id: 0,
             min: 1,
             max: 2,
-            histogram: Histogram::new_with_bounds(1, u64::MAX, 3).unwrap(),
+            sum: 3,
+            histogram: Histogram::new_with_bounds(1, 1_000_000, 3).unwrap(),
             percentiles: Arc::from([0.95_f64, 0.99_f64]),
             emit_base_metrics: HistogramBaseMetrics::ALL,
         });
@@ -140,5 +151,48 @@ mod tests {
         assert_eq!(wrapper.pool_id, 0);
         assert_eq!(wrapper.percentiles.as_ref(), &[0.5]);
         assert_eq!(wrapper.emit_base_metrics, config.emit_base_metrics());
+    }
+
+    #[test]
+    fn recycled_histogram_pool_has_a_fixed_capacity() {
+        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 1);
+        let wrapper = HistogramWrapper {
+            pool_id: 0,
+            min: u64::MAX,
+            max: u64::MIN,
+            sum: 0,
+            histogram: Histogram::new_with_bounds(1, 10, 1).unwrap(),
+            percentiles: Arc::from([]),
+            emit_base_metrics: HistogramBaseMetrics::ALL,
+        };
+
+        for _ in 0..=super::MAX_RECYCLED_HISTOGRAMS_PER_POOL {
+            aggregator.recycle_histogram(wrapper.clone());
+        }
+
+        assert_eq!(
+            aggregator.pool_histograms[0].len(),
+            super::MAX_RECYCLED_HISTOGRAMS_PER_POOL
+        );
+    }
+
+    #[test]
+    fn normal_dashmap_api_can_hash_aggregator_keys() {
+        let hasher = TestHasher::new();
+        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&hasher, 0);
+        let key = AggregatorEntryKey {
+            metric: RylvStr::from_static("metric"),
+            tags: SortedTags::new([RylvTag::from_static("env:test")], &hasher),
+            hash: 17,
+            fingerprint: 1,
+            id: 1,
+        };
+
+        aggregator.count.insert(key.clone(), AtomicI64::new(7));
+
+        assert_eq!(
+            aggregator.count.get(&key).unwrap().load(Ordering::Relaxed),
+            7
+        );
     }
 }

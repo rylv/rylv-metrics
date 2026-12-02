@@ -5,10 +5,10 @@
 /// **This macro is less efficient than calling the trait methods directly.**
 /// It uses `RylvStr::from()` for metric names and tags, which converts `&str` literals
 /// into `RylvStr::Borrowed`. When the aggregator stores a new metric key, `Borrowed`
-/// values require a heap allocation via `RylvStr::to_cow()` (`Cow::Owned`).
+/// values are copied into an `Arc<str>` by `RylvStr::into_static()`.
 ///
 /// In contrast, calling the trait methods directly with `RylvStr::from_static()` produces
-/// `RylvStr::Static`, which converts to `Cow::Borrowed` — **zero-copy, no allocation**.
+/// `RylvStr::Static`, which needs no allocation on `into_static()`.
 ///
 /// For hot paths where metric names and tags are known at compile time, prefer the direct API:
 ///
@@ -77,10 +77,10 @@ macro_rules! histogram {
 /// **This macro is less efficient than calling the trait methods directly.**
 /// It uses `RylvStr::from()` for metric names and tags, which converts `&str` literals
 /// into `RylvStr::Borrowed`. When the aggregator stores a new metric key, `Borrowed`
-/// values require a heap allocation via `RylvStr::to_cow()` (`Cow::Owned`).
+/// values are copied into an `Arc<str>` by `RylvStr::into_static()`.
 ///
 /// In contrast, calling the trait methods directly with `RylvStr::from_static()` produces
-/// `RylvStr::Static`, which converts to `Cow::Borrowed` — **zero-copy, no allocation**.
+/// `RylvStr::Static`, which needs no allocation on `into_static()`.
 ///
 /// For hot paths where metric names and tags are known at compile time, prefer the direct API:
 ///
@@ -143,10 +143,10 @@ macro_rules! count {
 /// **This macro is less efficient than calling the trait methods directly.**
 /// It uses `RylvStr::from()` for metric names and tags, which converts `&str` literals
 /// into `RylvStr::Borrowed`. When the aggregator stores a new metric key, `Borrowed`
-/// values require a heap allocation via `RylvStr::to_cow()` (`Cow::Owned`).
+/// values are copied into an `Arc<str>` by `RylvStr::into_static()`.
 ///
 /// In contrast, calling the trait methods directly with `RylvStr::from_static()` produces
-/// `RylvStr::Static`, which converts to `Cow::Borrowed` — **zero-copy, no allocation**.
+/// `RylvStr::Static`, which needs no allocation on `into_static()`.
 ///
 /// For hot paths where metric names and tags are known at compile time, prefer the direct API:
 ///
@@ -209,10 +209,10 @@ macro_rules! count_add {
 /// **This macro is less efficient than calling the trait methods directly.**
 /// It uses `RylvStr::from()` for metric names and tags, which converts `&str` literals
 /// into `RylvStr::Borrowed`. When the aggregator stores a new metric key, `Borrowed`
-/// values require a heap allocation via `RylvStr::to_cow()` (`Cow::Owned`).
+/// values are copied into an `Arc<str>` by `RylvStr::into_static()`.
 ///
 /// In contrast, calling the trait methods directly with `RylvStr::from_static()` produces
-/// `RylvStr::Static`, which converts to `Cow::Borrowed` — **zero-copy, no allocation**.
+/// `RylvStr::Static`, which needs no allocation on `into_static()`.
 ///
 /// For hot paths where metric names and tags are known at compile time, prefer the direct API:
 ///
