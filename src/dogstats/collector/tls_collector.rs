@@ -319,6 +319,25 @@ where
     #[cold]
     #[must_use]
     pub fn new(options: TLSCollectorOptions<S>) -> Self {
+        Self::new_with_pool_limits(
+            options,
+            DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
+            DEFAULT_MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL,
+        )
+    }
+
+    /// Creates a TLS collector with explicit limits for recycled histograms.
+    ///
+    /// The local limit applies per thread and histogram pool. The global limit
+    /// applies per histogram pool. Set either limit to `0` to disable recycling
+    /// in that pool.
+    #[cold]
+    #[must_use]
+    pub fn new_with_pool_limits(
+        options: TLSCollectorOptions<S>,
+        max_recycled_local_histograms_per_pool: usize,
+        max_recycled_global_histograms_per_pool: usize,
+    ) -> Self {
         let ResolvedHistogramConfigs {
             default_histogram_config,
             histogram_configs,
@@ -345,9 +364,8 @@ where
             recycled_local_aggregators: Mutex::new(Vec::new()),
             recycled_remove_keys: Mutex::new(Vec::new()),
             next_gauge_sequence: AtomicU64::new(0),
-            max_recycled_local_histograms_per_pool: options.max_recycled_local_histograms_per_pool,
-            max_recycled_global_histograms_per_pool: options
-                .max_recycled_global_histograms_per_pool,
+            max_recycled_local_histograms_per_pool,
+            max_recycled_global_histograms_per_pool,
         }
     }
 
@@ -1059,12 +1077,6 @@ where
     pub default_histogram_config: HistogramConfig,
     /// Hasher builder used by internal aggregation maps.
     pub hasher_builder: S,
-    /// Maximum number of unused histograms retained per thread and histogram pool.
-    /// Set to `0` to disable local histogram recycling.
-    pub max_recycled_local_histograms_per_pool: usize,
-    /// Maximum number of unused histograms retained per global histogram pool.
-    /// Set to `0` to disable global histogram recycling.
-    pub max_recycled_global_histograms_per_pool: usize,
 }
 
 impl Default for TLSCollectorOptions<DefaultMetricHasher> {
@@ -1074,9 +1086,6 @@ impl Default for TLSCollectorOptions<DefaultMetricHasher> {
             histogram_configs: HashMap::new(),
             default_histogram_config: HistogramConfig::default(),
             hasher_builder: DefaultMetricHasher::new(),
-            max_recycled_local_histograms_per_pool: DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
-            max_recycled_global_histograms_per_pool:
-                DEFAULT_MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL,
         }
     }
 }
@@ -3042,10 +3051,11 @@ mod tests {
     #[test]
     fn tls_local_histogram_pool_is_bounded() {
         for cap in [0, 2, DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL] {
-            let collector = TLSCollector::new(TLSCollectorOptions {
-                max_recycled_local_histograms_per_pool: cap,
-                ..Default::default()
-            });
+            let collector = TLSCollector::new_with_pool_limits(
+                TLSCollectorOptions::default(),
+                cap,
+                DEFAULT_MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL,
+            );
             let mut pools = vec![Vec::new()];
             for _ in 0..=cap {
                 let histogram = super::new_histogram_wrapper(
@@ -3221,10 +3231,11 @@ mod tests {
                 HashMap::with_hasher(hasher.clone()),
                 &hasher,
             );
-            let collector = TLSCollector::new(TLSCollectorOptions {
-                max_recycled_global_histograms_per_pool: cap,
-                ..Default::default()
-            });
+            let collector = TLSCollector::new_with_pool_limits(
+                TLSCollectorOptions::default(),
+                DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
+                cap,
+            );
             let mut global = GlobalAggregatorHb::with_pool_count(&hasher, resolved.pool_count);
 
             for id in 0..=cap {

@@ -167,8 +167,6 @@ where
     pub histogram_configs: std::collections::HashMap<String, HistogramConfig, S>,
     /// Default histogram configuration when metric-specific config is absent.
     pub default_histogram_config: HistogramConfig,
-    /// Maximum number of unused histograms retained per pool. `0` disables recycling.
-    pub max_recycled_histograms_per_pool: usize,
     /// Hasher builder used by internal aggregation maps.
     pub hasher_builder: S,
 }
@@ -180,7 +178,6 @@ impl Default for SharedCollectorOptions<DefaultMetricHasher> {
             stats_prefix: String::new(),
             histogram_configs: std::collections::HashMap::new(),
             default_histogram_config: HistogramConfig::default(),
-            max_recycled_histograms_per_pool: 100,
             hasher_builder: DefaultMetricHasher::new(),
         }
     }
@@ -300,9 +297,21 @@ where
     S: BuildHasher + Clone,
 {
     /// Creates a shared in-memory collector from the provided options.
+    /// Each pool retains at most 100 unused histograms.
     #[cold]
     #[must_use]
     pub fn new(options: SharedCollectorOptions<S>) -> Self {
+        Self::new_with_pool_limit(options, 100)
+    }
+
+    /// Creates a shared collector with a limit on unused histograms per pool.
+    /// A limit of `0` disables histogram recycling.
+    #[cold]
+    #[must_use]
+    pub fn new_with_pool_limit(
+        options: SharedCollectorOptions<S>,
+        max_recycled_histograms_per_pool: usize,
+    ) -> Self {
         let hasher_builder = options.hasher_builder.clone();
         let ResolvedHistogramConfigs {
             default_histogram_config,
@@ -318,13 +327,13 @@ where
             current_aggregator: Arc::new(ArcSwap::new(Arc::new(Aggregator::with_hasher_builder(
                 &hasher_builder,
                 pool_count,
-                options.max_recycled_histograms_per_pool,
+                max_recycled_histograms_per_pool,
             )))),
             pending_to_process_aggregator: Mutex::new(None),
             available_aggregator: Mutex::new(None),
             hasher_builder,
             pool_count,
-            max_recycled_histograms_per_pool: options.max_recycled_histograms_per_pool,
+            max_recycled_histograms_per_pool,
             default_histogram_config,
             histogram_configs,
             stats_prefix: options.stats_prefix,
@@ -2778,10 +2787,8 @@ mod tests {
     #[test]
     fn configured_histogram_pool_limit_applies_to_each_aggregator_generation() {
         for limit in [0, 2] {
-            let collector = SharedCollector::new(SharedCollectorOptions {
-                max_recycled_histograms_per_pool: limit,
-                ..Default::default()
-            });
+            let collector =
+                SharedCollector::new_with_pool_limit(SharedCollectorOptions::default(), limit);
 
             for generation in 0..2 {
                 for index in 0..3 {

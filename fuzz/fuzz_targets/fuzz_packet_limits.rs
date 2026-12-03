@@ -38,7 +38,6 @@ fuzz_target!(|data: &[u8]| {
         histogram_configs: std::collections::HashMap::new(),
         default_histogram_config: HistogramConfig::default(),
         hasher_builder: std::hash::RandomState::new(),
-        max_recycled_histograms_per_pool: 100,
     };
 
     let bind_addr = "0.0.0.0:0".parse().unwrap();

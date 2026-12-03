@@ -26,7 +26,6 @@ fn make_shared() -> SharedCollector<BenchHasher> {
         histogram_configs: std::collections::HashMap::with_hasher(ahash::RandomState::new()),
         default_histogram_config: rylv_metrics::HistogramConfig::default(),
         hasher_builder: ahash::RandomState::new(),
-        max_recycled_histograms_per_pool: 100,
     })
 }
 
