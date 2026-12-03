@@ -167,6 +167,8 @@ where
     pub histogram_configs: std::collections::HashMap<String, HistogramConfig, S>,
     /// Default histogram configuration when metric-specific config is absent.
     pub default_histogram_config: HistogramConfig,
+    /// Maximum number of unused histograms retained per pool. `0` disables recycling.
+    pub max_recycled_histograms_per_pool: usize,
     /// Hasher builder used by internal aggregation maps.
     pub hasher_builder: S,
 }
@@ -178,6 +180,7 @@ impl Default for SharedCollectorOptions<DefaultMetricHasher> {
             stats_prefix: String::new(),
             histogram_configs: std::collections::HashMap::new(),
             default_histogram_config: HistogramConfig::default(),
+            max_recycled_histograms_per_pool: 100,
             hasher_builder: DefaultMetricHasher::new(),
         }
     }
@@ -196,6 +199,7 @@ where
     available_aggregator: Mutex<Option<Aggregator<S>>>,
     hasher_builder: S,
     pool_count: usize,
+    max_recycled_histograms_per_pool: usize,
     default_histogram_config: ResolvedHistogramConfig,
     histogram_configs: std::collections::HashMap<String, ResolvedHistogramConfig, S>,
     stats_prefix: String,
@@ -314,11 +318,13 @@ where
             current_aggregator: Arc::new(ArcSwap::new(Arc::new(Aggregator::with_hasher_builder(
                 &hasher_builder,
                 pool_count,
+                options.max_recycled_histograms_per_pool,
             )))),
             pending_to_process_aggregator: Mutex::new(None),
             available_aggregator: Mutex::new(None),
             hasher_builder,
             pool_count,
+            max_recycled_histograms_per_pool: options.max_recycled_histograms_per_pool,
             default_histogram_config,
             histogram_configs,
             stats_prefix: options.stats_prefix,
@@ -337,7 +343,11 @@ where
                 .ok()?
                 .take()
                 .unwrap_or_else(|| {
-                    Aggregator::with_hasher_builder(&self.hasher_builder, self.pool_count)
+                    Aggregator::with_hasher_builder(
+                        &self.hasher_builder,
+                        self.pool_count,
+                        self.max_recycled_histograms_per_pool,
+                    )
                 });
             self.current_aggregator.swap(Arc::new(aggregator))
         };
@@ -2661,7 +2671,7 @@ mod tests {
         let collector = SharedCollector::new(SharedCollectorOptions::default());
         let mut removals = Vec::new();
         let mut aggregator =
-            Aggregator::with_hasher_builder(&collector.hasher_builder, collector.pool_count);
+            Aggregator::with_hasher_builder(&collector.hasher_builder, collector.pool_count, 100);
 
         record_all_helper_variants(&collector, &aggregator);
 
@@ -2690,7 +2700,7 @@ mod tests {
             &hasher,
         );
         let mut removals = Vec::new();
-        let mut aggregator = Aggregator::with_hasher_builder(&hasher, resolved.pool_count);
+        let mut aggregator = Aggregator::with_hasher_builder(&hasher, resolved.pool_count, 100);
         let empty_configs = HashMap::with_hasher(hasher);
 
         record_count_add_in_aggregator(
@@ -2763,6 +2773,42 @@ mod tests {
                 .pop()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn configured_histogram_pool_limit_applies_to_each_aggregator_generation() {
+        for limit in [0, 2] {
+            let collector = SharedCollector::new(SharedCollectorOptions {
+                max_recycled_histograms_per_pool: limit,
+                ..Default::default()
+            });
+
+            for generation in 0..2 {
+                for index in 0..3 {
+                    let name = format!("latency.{generation}.{index}");
+                    collector
+                        .histogram(RylvStr::from(name.as_str()), 10, &mut [])
+                        .unwrap();
+                }
+                // The first drain resets the histogram, and a later drain
+                // removes the empty entry once its generation rotates back.
+                for _ in 0..3 {
+                    let _ = drain_metrics_now(&collector);
+                }
+                let recycled_count = collector
+                    .available_aggregator
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .pool_histograms[0]
+                    .len();
+                assert_eq!(
+                    recycled_count, limit,
+                    "limit={limit}, generation={generation}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2873,7 +2919,7 @@ mod tests {
         let collector = SharedCollector::new(SharedCollectorOptions::default());
         let mut removals = Vec::new();
         let mut aggregator =
-            Aggregator::with_hasher_builder(&collector.hasher_builder, collector.pool_count);
+            Aggregator::with_hasher_builder(&collector.hasher_builder, collector.pool_count, 100);
 
         let sorted = collector
             .prepare_sorted_tags([RylvTag::from_static("b:2"), RylvTag::from_static("a:1")]);
@@ -2909,7 +2955,7 @@ mod tests {
     fn drain_frames_remove_empty_gauge_last_entries() {
         let hasher = crate::DefaultMetricHasher::new();
         let mut removals = Vec::new();
-        let mut aggregator = Aggregator::with_hasher_builder(&hasher, 0);
+        let mut aggregator = Aggregator::with_hasher_builder(&hasher, 0, 100);
 
         record_gauge_last_in_aggregator(
             &aggregator,
@@ -3070,7 +3116,7 @@ mod tests {
         let collector = SharedCollector::new(SharedCollectorOptions::default());
         let mut removals = Vec::new();
         let mut aggregator =
-            Aggregator::with_hasher_builder(&collector.hasher_builder, collector.pool_count);
+            Aggregator::with_hasher_builder(&collector.hasher_builder, collector.pool_count, 100);
 
         let sorted = collector
             .prepare_sorted_tags([RylvTag::from_static("b:2"), RylvTag::from_static("a:1")]);
@@ -3131,7 +3177,7 @@ mod tests {
             &hasher,
         );
         let mut removals = Vec::new();
-        let mut aggregator = Aggregator::with_hasher_builder(&hasher, resolved.pool_count);
+        let mut aggregator = Aggregator::with_hasher_builder(&hasher, resolved.pool_count, 100);
         let empty_configs = HashMap::with_hasher(hasher);
 
         let _ = record_timing_in_aggregator(
@@ -3202,7 +3248,7 @@ mod tests {
             &hasher,
         );
         let mut removals = Vec::new();
-        let mut aggregator = Aggregator::with_hasher_builder(&hasher, resolved.pool_count);
+        let mut aggregator = Aggregator::with_hasher_builder(&hasher, resolved.pool_count, 100);
         let empty_configs = HashMap::with_hasher(hasher);
         let pool_id = resolved.default_histogram_config.pool_id();
 

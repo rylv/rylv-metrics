@@ -60,6 +60,8 @@ fn benchmark_record_histogram(c: &mut Criterion) {
             .with_bounds(100, 2_000_000)
             .unwrap(),
         hasher_builder: ahash::RandomState::new(),
+        max_recycled_local_histograms_per_pool: 100,
+        max_recycled_global_histograms_per_pool: 100,
     });
 
     // let inner = SharedCollector::new(SharedCollectorOptions {
@@ -70,6 +72,7 @@ fn benchmark_record_histogram(c: &mut Criterion) {
     //         .with_bounds(100, 2_000_000)
     //         .unwrap(),
     //     hasher_builder: ahash::RandomState::new(),
+    //     max_recycled_histograms_per_pool: 100,
     // });
     let collector = MetricCollector::new(bind_addr, datadog_addr, options, inner)
         .expect("failed to create collector");

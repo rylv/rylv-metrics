@@ -28,8 +28,8 @@ use parking_lot::Mutex;
 use thread_local::ThreadLocal;
 use tracing::error;
 
-const MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL: Option<usize> = Some(100);
-const MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL: usize = 100;
+const DEFAULT_MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL: usize = 100;
+const DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GaugeLastState {
@@ -182,9 +182,10 @@ fn new_histogram_wrapper(
 fn recycle_local_histogram(
     pool_histograms: &mut [Vec<HistogramWrapper>],
     histogram: HistogramWrapper,
+    max_recycled_histograms_per_pool: usize,
 ) {
     let pool = &mut pool_histograms[histogram.pool_id];
-    if pool.len() < MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL {
+    if pool.len() < max_recycled_histograms_per_pool {
         pool.push(histogram);
     }
 }
@@ -306,6 +307,8 @@ where
     recycled_local_aggregators: Mutex<Vec<LocalAggregatorHb<S>>>,
     recycled_remove_keys: Mutex<Vec<Vec<RemoveKey>>>,
     next_gauge_sequence: AtomicU64,
+    max_recycled_local_histograms_per_pool: usize,
+    max_recycled_global_histograms_per_pool: usize,
 }
 
 impl<S> TLSCollector<S>
@@ -342,6 +345,9 @@ where
             recycled_local_aggregators: Mutex::new(Vec::new()),
             recycled_remove_keys: Mutex::new(Vec::new()),
             next_gauge_sequence: AtomicU64::new(0),
+            max_recycled_local_histograms_per_pool: options.max_recycled_local_histograms_per_pool,
+            max_recycled_global_histograms_per_pool: options
+                .max_recycled_global_histograms_per_pool,
         }
     }
 
@@ -393,6 +399,7 @@ where
                 &mut global_to_merge,
                 &self.pool_specs,
                 &mut to_remove,
+                self.max_recycled_local_histograms_per_pool,
             );
             to_remove.clear();
             self.recycle(local);
@@ -465,7 +472,11 @@ where
                             // The value was rejected: the wrapper stays
                             // empty, so it is recycled instead of being
                             // inserted into the table.
-                            recycle_local_histogram(split.pool_histograms, histogram);
+                            recycle_local_histogram(
+                                split.pool_histograms,
+                                histogram,
+                                self.max_recycled_local_histograms_per_pool,
+                            );
                         }
                         result
                     },
@@ -516,7 +527,11 @@ where
                                     // The value was rejected: the wrapper stays
                                     // empty, so it is recycled instead of being
                                     // inserted into the table.
-                                    recycle_local_histogram(split.pool_histograms, histogram);
+                                    recycle_local_histogram(
+                                        split.pool_histograms,
+                                        histogram,
+                                        self.max_recycled_local_histograms_per_pool,
+                                    );
                                 }
                                 result
                             })
@@ -565,7 +580,11 @@ where
                             // The value was rejected: the wrapper stays empty,
                             // so it is recycled instead of being inserted into
                             // the table.
-                            recycle_local_histogram(split.pool_histograms, histogram);
+                            recycle_local_histogram(
+                                split.pool_histograms,
+                                histogram,
+                                self.max_recycled_local_histograms_per_pool,
+                            );
                         }
                         result
                     },
@@ -623,7 +642,11 @@ where
                                     // The value was rejected: the wrapper stays
                                     // empty, so it is recycled instead of being
                                     // inserted into the table.
-                                    recycle_local_histogram(split.pool_histograms, histogram);
+                                    recycle_local_histogram(
+                                        split.pool_histograms,
+                                        histogram,
+                                        self.max_recycled_local_histograms_per_pool,
+                                    );
                                 }
                                 result
                             })
@@ -674,7 +697,11 @@ where
                                     // The value was rejected: the wrapper stays
                                     // empty, so it is recycled instead of being
                                     // inserted into the table.
-                                    recycle_local_histogram(split.pool_histograms, histogram);
+                                    recycle_local_histogram(
+                                        split.pool_histograms,
+                                        histogram,
+                                        self.max_recycled_local_histograms_per_pool,
+                                    );
                                 }
                                 result
                             })
@@ -723,7 +750,11 @@ where
                             // The value was rejected: the wrapper stays empty,
                             // so it is recycled instead of being inserted into
                             // the table.
-                            recycle_local_histogram(split.pool_histograms, histogram);
+                            recycle_local_histogram(
+                                split.pool_histograms,
+                                histogram,
+                                self.max_recycled_local_histograms_per_pool,
+                            );
                         }
                         result
                     },
@@ -1028,6 +1059,12 @@ where
     pub default_histogram_config: HistogramConfig,
     /// Hasher builder used by internal aggregation maps.
     pub hasher_builder: S,
+    /// Maximum number of unused histograms retained per thread and histogram pool.
+    /// Set to `0` to disable local histogram recycling.
+    pub max_recycled_local_histograms_per_pool: usize,
+    /// Maximum number of unused histograms retained per global histogram pool.
+    /// Set to `0` to disable global histogram recycling.
+    pub max_recycled_global_histograms_per_pool: usize,
 }
 
 impl Default for TLSCollectorOptions<DefaultMetricHasher> {
@@ -1037,6 +1074,9 @@ impl Default for TLSCollectorOptions<DefaultMetricHasher> {
             histogram_configs: HashMap::new(),
             default_histogram_config: HistogramConfig::default(),
             hasher_builder: DefaultMetricHasher::new(),
+            max_recycled_local_histograms_per_pool: DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
+            max_recycled_global_histograms_per_pool:
+                DEFAULT_MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL,
         }
     }
 }
@@ -1485,6 +1525,7 @@ fn merge_local_aggregator_into_global_hashbrown<S>(
     global: &mut GlobalAggregatorHb<S>,
     pool_specs: &[HistogramPoolSpec],
     to_remove: &mut Vec<RemoveKey>,
+    max_recycled_local_histograms_per_pool: usize,
 ) where
     S: BuildHasher + Clone,
 {
@@ -1571,6 +1612,7 @@ fn merge_local_aggregator_into_global_hashbrown<S>(
         &mut global.pool_histograms,
         pool_specs,
         to_remove,
+        max_recycled_local_histograms_per_pool,
     );
 
     merge_histogram_table_into_global(
@@ -1580,6 +1622,7 @@ fn merge_local_aggregator_into_global_hashbrown<S>(
         &mut global.pool_histograms,
         pool_specs,
         to_remove,
+        max_recycled_local_histograms_per_pool,
     );
 }
 
@@ -1590,6 +1633,7 @@ fn merge_histogram_table_into_global<S>(
     global_pool: &mut [Vec<HistogramWrapper>],
     pool_specs: &[HistogramPoolSpec],
     to_remove: &mut Vec<RemoveKey>,
+    max_recycled_local_histograms_per_pool: usize,
 ) where
     S: BuildHasher + Clone,
 {
@@ -1629,7 +1673,11 @@ fn merge_histogram_table_into_global<S>(
     remove_from_table_callback(local_table, to_remove, |histogram_wrapper| {
         let index = histogram_wrapper.pool_id;
         debug_assert!(index < local_pool.len());
-        recycle_local_histogram(local_pool, histogram_wrapper);
+        recycle_local_histogram(
+            local_pool,
+            histogram_wrapper,
+            max_recycled_local_histograms_per_pool,
+        );
     });
 }
 
@@ -2089,9 +2137,7 @@ where
                         };
                         if let Some((_, histogram)) = take_drained_key(table, &key) {
                             let pool = &mut aggregator.pool_histograms[histogram.pool_id];
-                            if MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL
-                                .is_none_or(|cap| pool.len() < cap)
-                            {
+                            if pool.len() < self.collector.max_recycled_global_histograms_per_pool {
                                 pool.push(histogram);
                             }
                         }
@@ -2198,7 +2244,8 @@ mod tests {
         build_lookup_key, get_histogram_from_pool, get_histogram_from_pool_config,
         merge_local_aggregator_into_global_hashbrown, recycle_local_histogram, GaugeLastState,
         GaugeStateHb, GlobalAggregatorHb, LocalAggregatorHb, TLSCollector, TLSCollectorOptions,
-        TLSDrain, MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL, MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
+        TLSDrain, DEFAULT_MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL,
+        DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
     };
     use crate::dogstats::aggregator::HistogramWrapper;
     use crate::dogstats::collector::{
@@ -2804,6 +2851,7 @@ mod tests {
             &mut global,
             &resolved.pool_specs,
             &mut to_remove,
+            DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
         );
 
         assert_eq!(global.count.len(), 1);
@@ -2830,6 +2878,7 @@ mod tests {
             &mut global,
             &resolved.pool_specs,
             &mut to_remove,
+            DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
         );
 
         assert_eq!(global.count.iter().next().unwrap().1, 5);
@@ -2883,6 +2932,7 @@ mod tests {
             &mut global,
             &resolved.pool_specs,
             &mut to_remove,
+            DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
         );
 
         let mut global_counts: Vec<(String, i64)> = global
@@ -2991,19 +3041,29 @@ mod tests {
 
     #[test]
     fn tls_local_histogram_pool_is_bounded() {
-        let mut pools = vec![Vec::new()];
-        for _ in 0..=MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL {
-            let histogram = super::new_histogram_wrapper(
-                0,
-                crate::SigFig::THREE,
-                Bounds::default(),
-                Arc::from([0.95_f64]),
-                HistogramBaseMetrics::ALL,
-            )
-            .unwrap();
-            recycle_local_histogram(&mut pools, histogram);
+        for cap in [0, 2, DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL] {
+            let collector = TLSCollector::new(TLSCollectorOptions {
+                max_recycled_local_histograms_per_pool: cap,
+                ..Default::default()
+            });
+            let mut pools = vec![Vec::new()];
+            for _ in 0..=cap {
+                let histogram = super::new_histogram_wrapper(
+                    0,
+                    crate::SigFig::THREE,
+                    Bounds::default(),
+                    Arc::from([0.95_f64]),
+                    HistogramBaseMetrics::ALL,
+                )
+                .unwrap();
+                recycle_local_histogram(
+                    &mut pools,
+                    histogram,
+                    collector.max_recycled_local_histograms_per_pool,
+                );
+            }
+            assert_eq!(pools[0].len(), cap);
         }
-        assert_eq!(pools[0].len(), MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL);
     }
 
     #[test]
@@ -3129,6 +3189,7 @@ mod tests {
             &mut global,
             &resolved.pool_specs,
             &mut to_remove,
+            DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
         );
 
         assert_eq!(global.histograms.len(), 1);
@@ -3149,16 +3210,22 @@ mod tests {
 
     #[test]
     fn tls_drain_caps_recycled_global_histogram_and_timing_pools() {
-        for timing in [false, true] {
+        for (timing, cap) in [false, true].into_iter().flat_map(|timing| {
+            [0, 2, DEFAULT_MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL]
+                .into_iter()
+                .map(move |cap| (timing, cap))
+        }) {
             let hasher = crate::DefaultMetricHasher::new();
             let resolved = resolve_histogram_configs(
                 HistogramConfig::default(),
                 HashMap::with_hasher(hasher.clone()),
                 &hasher,
             );
-            let collector = TLSCollector::new(TLSCollectorOptions::default());
+            let collector = TLSCollector::new(TLSCollectorOptions {
+                max_recycled_global_histograms_per_pool: cap,
+                ..Default::default()
+            });
             let mut global = GlobalAggregatorHb::with_pool_count(&hasher, resolved.pool_count);
-            let cap = MAX_RECYCLED_GLOBAL_HISTOGRAMS_PER_POOL.unwrap();
 
             for id in 0..=cap {
                 let metric = format!("empty_latency_{id}");
@@ -3227,6 +3294,7 @@ mod tests {
             &mut global,
             &resolved.pool_specs,
             &mut to_remove,
+            DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
         );
 
         let global_val = &global.gauge_last.iter().next().unwrap().1;
@@ -3426,6 +3494,7 @@ mod tests {
             &mut global,
             &resolved.pool_specs,
             &mut to_remove,
+            DEFAULT_MAX_RECYCLED_LOCAL_HISTOGRAMS_PER_POOL,
         );
 
         assert_eq!(global.timings.len(), 1);

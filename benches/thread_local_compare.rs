@@ -21,6 +21,7 @@ fn make_collector() -> SharedCollector<BenchHasher> {
         histogram_configs: std::collections::HashMap::with_hasher(ahash::RandomState::new()),
         default_histogram_config: rylv_metrics::HistogramConfig::default(),
         hasher_builder: ahash::RandomState::new(),
+        max_recycled_histograms_per_pool: 100,
     };
 
     SharedCollector::new(options)
@@ -35,6 +36,8 @@ fn make_tls_collector() -> TLSCollector<BenchHasher> {
         histogram_configs: std::collections::HashMap::with_hasher(ahash::RandomState::new()),
         default_histogram_config: rylv_metrics::HistogramConfig::default(),
         hasher_builder: ahash::RandomState::new(),
+        max_recycled_local_histograms_per_pool: 100,
+        max_recycled_global_histograms_per_pool: 100,
     };
 
     TLSCollector::new(options)

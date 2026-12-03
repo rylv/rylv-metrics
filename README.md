@@ -176,7 +176,12 @@ histogram!(collector, "response.time", 150, "service:api");
 
 You can configure per-metric or default histogram behavior with `HistogramConfig`
 (significant figures, percentile list, and base metric toggles).
-Each histogram pool retains at most 100 unused histograms after a drain.
+Histogram recycling limits are configurable through collector options. Set
+`SharedCollectorOptions::max_recycled_histograms_per_pool` for shared pools, or
+`TLSCollectorOptions::max_recycled_local_histograms_per_pool` and
+`TLSCollectorOptions::max_recycled_global_histograms_per_pool` for TLS pools.
+Each defaults to 100 unused histograms per pool; `0` disables recycling for
+that pool type. The TLS local limit applies separately to each thread's pools.
 
 `timing` computes the same aggregates as `histogram` and sends the derived
 values as gauges. It does not send raw `|ms` values for server-side aggregation.

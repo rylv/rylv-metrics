@@ -16,8 +16,6 @@ impl<S: BuildHasher + Clone> Hash for AggregatorEntryKey<S> {
     }
 }
 
-const MAX_RECYCLED_HISTOGRAMS_PER_POOL: usize = 100;
-
 pub struct Aggregator<S = DefaultMetricHasher>
 where
     S: BuildHasher + Clone,
@@ -28,13 +26,18 @@ where
     pub gauge: DashMap<AggregatorEntryKey<S>, GaugeState, S>,
     pub gauge_last: DashMap<AggregatorEntryKey<S>, GaugeLastState, S>,
     pub pool_histograms: Vec<ArrayQueue<HistogramWrapper>>,
+    max_recycled_histograms_per_pool: usize,
 }
 
 impl<S> Aggregator<S>
 where
     S: BuildHasher + Clone,
 {
-    pub(crate) fn with_hasher_builder(hasher_builder: &S, pool_count: usize) -> Self {
+    pub(crate) fn with_hasher_builder(
+        hasher_builder: &S,
+        pool_count: usize,
+        max_recycled_histograms_per_pool: usize,
+    ) -> Self {
         Self {
             histograms: DashMap::with_hasher(hasher_builder.clone()),
             timings: DashMap::with_hasher(hasher_builder.clone()),
@@ -42,13 +45,16 @@ where
             gauge: DashMap::with_hasher(hasher_builder.clone()),
             gauge_last: DashMap::with_hasher(hasher_builder.clone()),
             pool_histograms: (0..pool_count)
-                .map(|_| ArrayQueue::new(MAX_RECYCLED_HISTOGRAMS_PER_POOL))
+                .map(|_| ArrayQueue::new(max_recycled_histograms_per_pool.max(1)))
                 .collect(),
+            max_recycled_histograms_per_pool,
         }
     }
 
     pub(crate) fn recycle_histogram(&self, histogram: HistogramWrapper) {
-        let _ = self.pool_histograms[histogram.pool_id].push(histogram);
+        if self.max_recycled_histograms_per_pool > 0 {
+            let _ = self.pool_histograms[histogram.pool_id].push(histogram);
+        }
     }
 
     pub(crate) fn get_histogram(
@@ -99,7 +105,7 @@ mod tests {
 
     #[test]
     fn with_hasher_builder_creates_requested_pool_count() {
-        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 3);
+        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 3, 100);
 
         assert_eq!(aggregator.pool_histograms.len(), 3);
         assert!(aggregator.histograms.is_empty());
@@ -111,7 +117,7 @@ mod tests {
 
     #[test]
     fn get_histogram_creates_new_wrapper_when_pool_is_empty() {
-        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 1);
+        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 1, 100);
         let config = ResolvedHistogramConfig::from_config(HistogramConfig::default(), 0);
 
         let wrapper = aggregator.get_histogram(0, &config).unwrap();
@@ -124,7 +130,7 @@ mod tests {
 
     #[test]
     fn get_histogram_reuses_pool_entry_and_refreshes_metadata() {
-        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 1);
+        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 1, 100);
         let config = ResolvedHistogramConfig::from_config(
             HistogramConfig::new(SigFig::default(), vec![0.5])
                 .unwrap()
@@ -154,8 +160,8 @@ mod tests {
     }
 
     #[test]
-    fn recycled_histogram_pool_has_a_fixed_capacity() {
-        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 1);
+    fn recycled_histogram_pool_respects_configured_capacity() {
+        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 1, 2);
         let wrapper = HistogramWrapper {
             pool_id: 0,
             min: u64::MAX,
@@ -166,20 +172,20 @@ mod tests {
             emit_base_metrics: HistogramBaseMetrics::ALL,
         };
 
-        for _ in 0..=super::MAX_RECYCLED_HISTOGRAMS_PER_POOL {
+        for _ in 0..3 {
             aggregator.recycle_histogram(wrapper.clone());
         }
+        assert_eq!(aggregator.pool_histograms[0].len(), 2);
 
-        assert_eq!(
-            aggregator.pool_histograms[0].len(),
-            super::MAX_RECYCLED_HISTOGRAMS_PER_POOL
-        );
+        let disabled = Aggregator::<TestHasher>::with_hasher_builder(&TestHasher::new(), 1, 0);
+        disabled.recycle_histogram(wrapper);
+        assert_eq!(disabled.pool_histograms[0].len(), 0);
     }
 
     #[test]
     fn normal_dashmap_api_can_hash_aggregator_keys() {
         let hasher = TestHasher::new();
-        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&hasher, 0);
+        let aggregator = Aggregator::<TestHasher>::with_hasher_builder(&hasher, 0, 100);
         let key = AggregatorEntryKey {
             metric: RylvStr::from_static("metric"),
             tags: SortedTags::new([RylvTag::from_static("env:test")], &hasher),
