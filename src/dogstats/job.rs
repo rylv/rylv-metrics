@@ -1,7 +1,7 @@
 use crate::dogstats::collector::{
     DrainMetricCollectorTrait, MetricDrain, MetricSuffix, MetricValue,
 };
-use crate::dogstats::format::format_value;
+use crate::dogstats::format::{format_percentile_suffix, format_value};
 use crate::dogstats::writer::StatsWriterHolder;
 use crate::MetricResult;
 
@@ -120,17 +120,7 @@ where
     }
 
     fn get_percentile_suffix(percentile: f64, bump: &Bump) -> &str {
-        let mut percentile_number = (percentile * 100.0).to_string();
-        if percentile_number.contains('.') {
-            while percentile_number.ends_with('0') {
-                percentile_number.pop();
-            }
-            if percentile_number.ends_with('.') {
-                percentile_number.pop();
-            }
-        }
-
-        let suffix = format!(".{percentile_number}percentile");
+        let suffix = format_percentile_suffix(percentile);
         bump.alloc_str(&suffix)
     }
 }

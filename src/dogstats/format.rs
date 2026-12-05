@@ -45,6 +45,56 @@ pub fn format_float(value: f64, out: &mut String) -> &str {
     out.as_str()
 }
 
+/// Converts a percentile fraction to the decimal suffix used in metric names.
+/// Moving the decimal point in its shortest representation avoids binary
+/// multiplication artifacts such as `56.99999999999999percentile` for 0.57.
+#[cfg(any(feature = "udp", test))]
+pub fn format_percentile_suffix(percentile: f64) -> String {
+    if percentile == 0.0 {
+        return ".0percentile".to_string();
+    }
+    let shortest = percentile.to_string();
+    let (mantissa, exponent) = shortest
+        .split_once(['e', 'E'])
+        .map_or((shortest.as_str(), 0), |(mantissa, exponent)| {
+            (mantissa, exponent.parse::<i32>().unwrap_or(0))
+        });
+    let decimal_position = i32::try_from(mantissa.find('.').unwrap_or(mantissa.len())).unwrap_or(0);
+    let digits: String = mantissa
+        .chars()
+        .filter(|character| *character != '.')
+        .collect();
+    let shifted_position = decimal_position + exponent + 2;
+
+    let (integer, fraction) = if shifted_position <= 0 {
+        (
+            String::from("0"),
+            format!(
+                "{}{}",
+                "0".repeat(usize::try_from(-shifted_position).unwrap_or(0)),
+                digits
+            ),
+        )
+    } else {
+        let position = usize::try_from(shifted_position).unwrap_or(0);
+        let mut padded = digits;
+        if padded.len() < position {
+            padded.push_str(&"0".repeat(position - padded.len()));
+        }
+        let (integer, fraction) = padded.split_at(position);
+        (integer.to_string(), fraction.to_string())
+    };
+
+    let integer = integer.trim_start_matches('0');
+    let integer = if integer.is_empty() { "0" } else { integer };
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        format!(".{integer}percentile")
+    } else {
+        format!(".{integer}.{fraction}percentile")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{format_float, format_value};
@@ -90,6 +140,20 @@ mod tests {
         assert_eq!(
             format_value(MetricValue::Float(2.5), &mut int_buffer, &mut float_buffer),
             "2.5"
+        );
+    }
+
+    #[test]
+    fn percentile_suffix_uses_decimal_fraction() {
+        use super::format_percentile_suffix;
+
+        assert_eq!(format_percentile_suffix(0.57), ".57percentile");
+        assert_eq!(format_percentile_suffix(0.29), ".29percentile");
+        assert_eq!(format_percentile_suffix(-0.0), ".0percentile");
+        assert_eq!(format_percentile_suffix(0.955), ".95.5percentile");
+        assert_eq!(
+            format_percentile_suffix(0.000_000_001),
+            ".0.0000001percentile"
         );
     }
 }

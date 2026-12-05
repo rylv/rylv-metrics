@@ -1,8 +1,11 @@
 use std::{
     hash::BuildHasher,
     net::SocketAddr,
-    sync::Arc,
-    thread::{spawn, JoinHandle},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    thread::{Builder, JoinHandle},
     time::Duration,
 };
 
@@ -25,6 +28,8 @@ use crossbeam::channel::{unbounded, Sender};
 use rustix::net::SocketAddrAny;
 use std::net::UdpSocket;
 use tracing::error;
+
+static NEXT_FLUSH_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Specifies the UDP writer backend to use for sending metrics.
 ///
@@ -143,16 +148,19 @@ where
         let inner = Arc::new(inner);
         let (sender, receiver) = unbounded::<()>();
         let runtime_inner = Arc::clone(&inner);
-        let job_handle = spawn(move || {
-            let holder = StatsWriterHolder::new(
-                writer,
-                writer_type,
-                max_udp_packet_size,
-                max_udp_batch_size,
-            );
+        let worker_id = NEXT_FLUSH_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+        let job_handle = Builder::new()
+            .name(format!("rylv-f{worker_id}-{flush_interval:?}"))
+            .spawn(move || {
+                let holder = StatsWriterHolder::new(
+                    writer,
+                    writer_type,
+                    max_udp_packet_size,
+                    max_udp_batch_size,
+                );
 
-            initialize_job(flush_interval, &receiver, runtime_inner, holder)
-        });
+                initialize_job(flush_interval, &receiver, runtime_inner, holder)
+            })?;
         Ok(Self {
             inner,
             sender: Some(sender),
@@ -604,6 +612,45 @@ mod tests {
     }
 
     #[test]
+    fn flush_workers_have_distinct_names_with_their_intervals() {
+        let new_collector = |interval| {
+            MetricCollector::new(
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:8125".parse().unwrap(),
+                MetricCollectorOptions {
+                    flush_interval: interval,
+                    ..MetricCollectorOptions::default()
+                },
+                FakeInner::default(),
+            )
+            .unwrap()
+        };
+
+        let ten_seconds = new_collector(Duration::from_secs(10));
+        let sixty_seconds = new_collector(Duration::from_secs(60));
+        let ten_seconds_name = ten_seconds
+            .job_handle
+            .as_ref()
+            .unwrap()
+            .thread()
+            .name()
+            .unwrap();
+        let sixty_seconds_name = sixty_seconds
+            .job_handle
+            .as_ref()
+            .unwrap()
+            .thread()
+            .name()
+            .unwrap();
+
+        assert!(ten_seconds_name.starts_with("rylv-f"));
+        assert!(ten_seconds_name.ends_with("-10s"));
+        assert!(sixty_seconds_name.starts_with("rylv-f"));
+        assert!(sixty_seconds_name.ends_with("-60s"));
+        assert_ne!(ten_seconds_name, sixty_seconds_name);
+    }
+
+    #[test]
     fn simple_writer_accepts_ipv6_destination() {
         let collector = MetricCollector::new(
             "[::1]:0".parse().unwrap(),
@@ -616,6 +663,44 @@ mod tests {
         );
 
         assert!(collector.is_ok());
+    }
+
+    #[cfg(feature = "shared-collector")]
+    #[test]
+    fn udp_wire_formats_decimal_percentiles_without_binary_artifacts() {
+        use crate::{HistogramConfig, SharedCollector, SharedCollectorOptions};
+        use std::net::UdpSocket;
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let inner = SharedCollector::new(SharedCollectorOptions {
+            default_histogram_config: HistogramConfig::new(crate::SigFig::THREE, vec![0.57, 0.29])
+                .unwrap(),
+            ..Default::default()
+        });
+        let collector = MetricCollector::new(
+            "127.0.0.1:0".parse().unwrap(),
+            receiver.local_addr().unwrap(),
+            MetricCollectorOptions {
+                flush_interval: Duration::from_secs(60),
+                ..Default::default()
+            },
+            inner,
+        )
+        .unwrap();
+        collector
+            .histogram(RylvStr::from_static("odd.percentiles"), 100, &mut [])
+            .unwrap();
+        drop(collector);
+
+        let mut packet = [0_u8; 4096];
+        let (length, _) = receiver.recv_from(&mut packet).unwrap();
+        let wire = std::str::from_utf8(&packet[..length]).unwrap();
+        assert!(wire.contains("odd.percentiles.57percentile:100|g\n"));
+        assert!(wire.contains("odd.percentiles.29percentile:100|g\n"));
+        assert!(!wire.contains("99999999999"));
     }
 
     #[test]

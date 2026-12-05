@@ -9,6 +9,67 @@ use std::net::{SocketAddr, UdpSocket};
 
 use crate::{MetricKind, MetricResult, StatsWriterType};
 
+// Both sendmmsg and sendmsg_x reject a datagram with more than this many iovecs.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+const MAX_IOVECS_PER_DATAGRAM: usize = 1024;
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn send_all_batch<T>(
+    messages: &mut [T],
+    mut transmit: impl FnMut(&mut [T]) -> MetricResult<usize>,
+) -> MetricResult<usize> {
+    let mut completed = 0;
+    while completed < messages.len() {
+        let remaining = messages.len() - completed;
+        let count = transmit(&mut messages[completed..])?;
+        if count == 0 || count > remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "batch writer did not send the remaining datagrams",
+            )
+            .into());
+        }
+        completed += count;
+    }
+    Ok(completed)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+// Rarely, one metric has over 1024 string fragments even though its bytes fit
+// in a datagram. A fresh batch cannot reduce its iovec count.
+#[cold]
+fn send_fragmented_metric(
+    writer: &impl Writer,
+    metrics: &[&str],
+    tags: &str,
+    value: &str,
+    metric_type: &str,
+    metric_len: usize,
+) -> MetricResult<()> {
+    let mut packet = Vec::with_capacity(metric_len);
+    for metric in metrics {
+        packet.extend_from_slice(metric.as_bytes());
+    }
+    packet.extend_from_slice(b":");
+    packet.extend_from_slice(value.as_bytes());
+    packet.extend_from_slice(b"|");
+    packet.extend_from_slice(metric_type.as_bytes());
+    if !tags.is_empty() {
+        packet.extend_from_slice(b"|#");
+        packet.extend_from_slice(tags.as_bytes());
+    }
+    packet.extend_from_slice(b"\n");
+    let sent = writer.write(&packet)?;
+    if sent != packet.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "writer sent only part of a datagram",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 // Apple-specific imports for sendmmsg_x
 use std::mem::transmute;
 #[cfg(target_vendor = "apple")]
@@ -348,6 +409,7 @@ pub struct StatsWriterLinux<T> {
     // current state
     queued_transmits: Vec<super::writer_utils::Transmit<'static>>,
     current_transmit: super::writer_utils::Transmit<'static>,
+    current_iovecs: usize,
 
     // for reuse in application lifetime
     pool_transmits: Vec<super::writer_utils::Transmit<'static>>,
@@ -364,6 +426,7 @@ impl<T: Writer> StatsWriterLinux<T> {
 
             queued_transmits: Vec::with_capacity(max_udp_batch_size),
             current_transmit: super::writer_utils::Transmit::new(max_udp_packet_size),
+            current_iovecs: 0,
 
             pool_transmits: Vec::with_capacity(max_udp_batch_size),
             tmp_mmsghdrs: Vec::with_capacity(max_udp_batch_size),
@@ -376,6 +439,7 @@ impl<T: Writer> StatsWriterLinux<T> {
             .pop()
             .unwrap_or_else(|| super::writer_utils::Transmit::new(self.max_udp_packet_size));
         let old_transmit = std::mem::replace(&mut self.current_transmit, new_current);
+        self.current_iovecs = 0;
         self.queued_transmits.push(old_transmit);
     }
 
@@ -398,7 +462,9 @@ impl<T: Writer> StatsWriterLinux<T> {
                 self.tmp_mmsghdrs.push(mmsghdr);
             }
 
-            let result = self.writer.write_mvec(&mut self.tmp_mmsghdrs);
+            let result = send_all_batch(&mut self.tmp_mmsghdrs, |remaining| {
+                self.writer.write_mvec(remaining)
+            });
             self.tmp_mmsghdrs.clear();
             result?
         };
@@ -416,6 +482,22 @@ impl<T: Writer> StatsWriterLinux<T> {
             self.queue_current_transmit();
         }
         self.flush_queued_transmits()
+    }
+
+    #[cold]
+    fn write_metric_exceeding_iovec_limit(
+        &mut self,
+        metrics: &[&str],
+        tags: &str,
+        value: &str,
+        metric_type: &str,
+        metric_len: usize,
+    ) -> MetricResult<()> {
+        if self.current_transmit.len() > 0 {
+            self.queue_current_transmit();
+        }
+        self.flush_queued_transmits()?;
+        send_fragmented_metric(&self.writer, metrics, tags, value, metric_type, metric_len)
     }
 }
 
@@ -459,8 +541,21 @@ impl<T: Writer> BorrowingStatsWriter for StatsWriterLinux<T> {
             return Err(format!("Metric is larger than {}", self.max_udp_packet_size).into());
         }
 
+        let metric_iovecs = metrics.len() + if tags.is_empty() { 5 } else { 7 };
+        if metric_iovecs > MAX_IOVECS_PER_DATAGRAM {
+            return self.write_metric_exceeding_iovec_limit(
+                metrics,
+                tags,
+                value,
+                metric_type,
+                metric_len,
+            );
+        }
+
         #[allow(clippy::cast_possible_truncation)]
-        if !self.current_transmit.enough_space_for(metric_len as u16) {
+        if !self.current_transmit.enough_space_for(metric_len as u16)
+            || self.current_iovecs + metric_iovecs > MAX_IOVECS_PER_DATAGRAM
+        {
             self.queue_current_transmit();
         }
 
@@ -478,6 +573,7 @@ impl<T: Writer> BorrowingStatsWriter for StatsWriterLinux<T> {
             self.current_transmit.push(IoSlice::new(tags.as_bytes()));
         }
         self.current_transmit.push(IoSlice::new(b"\n"));
+        self.current_iovecs += metric_iovecs;
 
         if self.queued_transmits.len() == self.queued_transmits.capacity() {
             self.flush_queued_transmits()?;
@@ -493,6 +589,7 @@ impl<T: Writer> BorrowingStatsWriter for StatsWriterLinux<T> {
         // Keep descriptor allocations for the next session.
         self.tmp_mmsghdrs.clear();
         self.current_transmit.reset();
+        self.current_iovecs = 0;
         while let Some(mut transmit) = self.queued_transmits.pop() {
             transmit.reset();
             self.pool_transmits.push(transmit);
@@ -513,6 +610,7 @@ pub struct StatsWriterApple<T> {
     // and little unsafe transmute because we know that the transmit is not used after the processing
     queued_transmits: Vec<super::writer_utils::Transmit<'static>>,
     current_transmit: super::writer_utils::Transmit<'static>,
+    current_iovecs: usize,
 
     // for reuse in application lifetime
     // If not processing this pools are empty
@@ -551,6 +649,7 @@ impl<T: Writer> StatsWriterApple<T> {
             pool_transmits: Vec::with_capacity(max_udp_batch_size),
             tmp_mmsghdrs: Vec::with_capacity(max_udp_batch_size),
             current_transmit: super::writer_utils::Transmit::new(max_udp_packet_size),
+            current_iovecs: 0,
         }
     }
 
@@ -560,6 +659,7 @@ impl<T: Writer> StatsWriterApple<T> {
             .pop()
             .unwrap_or_else(|| super::writer_utils::Transmit::new(self.max_udp_packet_size));
         let old_transmit = std::mem::replace(&mut self.current_transmit, new_current);
+        self.current_iovecs = 0;
         self.queued_transmits.push(old_transmit);
     }
 
@@ -599,20 +699,24 @@ impl<T: Writer> StatsWriterApple<T> {
             });
         }
 
-        #[allow(clippy::cast_possible_truncation)]
-        let result = unsafe {
-            sendmsg_x(
-                sock_fd,
-                self.tmp_mmsghdrs.as_ptr(),
-                self.tmp_mmsghdrs.len() as libc::c_uint,
-                0,
-            )
-        };
+        let result = send_all_batch(&mut self.tmp_mmsghdrs, |remaining| {
+            #[allow(clippy::cast_possible_truncation)]
+            let sent = unsafe {
+                sendmsg_x(
+                    sock_fd,
+                    remaining.as_ptr(),
+                    remaining.len() as libc::c_uint,
+                    0,
+                )
+            };
+            if sent < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            #[allow(clippy::cast_sign_loss)]
+            Ok(sent as usize)
+        });
         self.tmp_mmsghdrs.clear();
-
-        if result < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let sent = result?;
 
         // Return transmits to pool for reuse
         while let Some(mut transmit) = self.queued_transmits.pop() {
@@ -620,8 +724,7 @@ impl<T: Writer> StatsWriterApple<T> {
             self.pool_transmits.push(transmit);
         }
 
-        #[allow(clippy::cast_sign_loss)]
-        Ok(result as usize)
+        Ok(sent)
     }
 
     pub fn flush(&mut self) -> MetricResult<usize> {
@@ -630,13 +733,28 @@ impl<T: Writer> StatsWriterApple<T> {
         }
         self.flush_queued_transmits()
     }
+
+    #[cold]
+    fn write_metric_exceeding_iovec_limit(
+        &mut self,
+        metrics: &[&str],
+        tags: &str,
+        value: &str,
+        metric_type: &str,
+        metric_len: usize,
+    ) -> MetricResult<()> {
+        if self.current_transmit.len() > 0 {
+            self.queue_current_transmit();
+        }
+        self.flush_queued_transmits()?;
+        send_fragmented_metric(&self.writer, metrics, tags, value, metric_type, metric_len)
+    }
 }
 
 const fn metric_str(metric_type: MetricKind) -> &'static str {
     match metric_type {
         MetricKind::Count => "c",
-        MetricKind::GaugeAvg | MetricKind::Gauge => "g",
-        MetricKind::Timing => "ms",
+        MetricKind::GaugeAvg | MetricKind::Gauge | MetricKind::Timing => "g",
     }
 }
 
@@ -671,8 +789,21 @@ impl<T: Writer> BorrowingStatsWriter for StatsWriterApple<T> {
             return Err(format!("Metric is larger than {}", self.max_udp_packet_size).into());
         }
 
+        let metric_iovecs = metrics.len() + if tags.is_empty() { 5 } else { 7 };
+        if metric_iovecs > MAX_IOVECS_PER_DATAGRAM {
+            return self.write_metric_exceeding_iovec_limit(
+                metrics,
+                tags,
+                value,
+                metric_type,
+                metric_len,
+            );
+        }
+
         #[allow(clippy::cast_possible_truncation)]
-        if !self.current_transmit.enough_space_for(metric_len as u16) {
+        if !self.current_transmit.enough_space_for(metric_len as u16)
+            || self.current_iovecs + metric_iovecs > MAX_IOVECS_PER_DATAGRAM
+        {
             self.queue_current_transmit();
         }
 
@@ -689,6 +820,7 @@ impl<T: Writer> BorrowingStatsWriter for StatsWriterApple<T> {
             self.current_transmit.push(IoSlice::new(tags.as_bytes()));
         }
         self.current_transmit.push(IoSlice::new(b"\n"));
+        self.current_iovecs += metric_iovecs;
 
         if self.queued_transmits.len() == self.queued_transmits.capacity() {
             self.flush_queued_transmits()?;
@@ -705,6 +837,7 @@ impl<T: Writer> BorrowingStatsWriter for StatsWriterApple<T> {
         // Keep descriptor allocations for the next session.
         self.tmp_mmsghdrs.clear();
         self.current_transmit.reset();
+        self.current_iovecs = 0;
         while let Some(mut transmit) = self.queued_transmits.pop() {
             transmit.reset();
             self.pool_transmits.push(transmit);
@@ -730,6 +863,13 @@ impl<T: Writer> StatsWriterSimple<T> {
     fn flush_current_transmit(&mut self) -> MetricResult<usize> {
         if !self.current_transmit.is_empty() {
             let result = self.writer.write(self.current_transmit.as_bytes())?;
+            if result != self.current_transmit.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "writer sent only part of a datagram",
+                )
+                .into());
+            }
             // only flush when no error occurs
             self.current_transmit.clear();
             return Ok(result);
@@ -797,12 +937,21 @@ mod tests {
 
     struct MockWriter {
         written: RefCell<Vec<Vec<u8>>>,
+        write_limit: Option<usize>,
     }
 
     impl MockWriter {
         fn new() -> Self {
             Self {
                 written: RefCell::new(Vec::new()),
+                write_limit: None,
+            }
+        }
+
+        fn with_write_limit(limit: usize) -> Self {
+            Self {
+                written: RefCell::new(Vec::new()),
+                write_limit: Some(limit),
             }
         }
 
@@ -813,8 +962,9 @@ mod tests {
 
     impl Writer for MockWriter {
         fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
-            self.written.borrow_mut().push(buf.to_vec());
-            Ok(buf.len())
+            let len = self.write_limit.unwrap_or(buf.len()).min(buf.len());
+            self.written.borrow_mut().push(buf[..len].to_vec());
+            Ok(len)
         }
 
         #[cfg(target_os = "linux")]
@@ -874,7 +1024,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_writer_timing_metric_type() {
+    fn simple_writer_timing_aggregate_uses_gauge_type() {
         let mock = MockWriter::new();
         let mut writer = StatsWriterSimple::new(&mock, 1432);
 
@@ -885,7 +1035,17 @@ mod tests {
 
         let written = mock.take_written();
         let line = String::from_utf8(written[0].clone()).unwrap();
-        assert_eq!(line, "dur:100|ms\n");
+        assert_eq!(line, "dur:100|g\n");
+    }
+
+    #[test]
+    fn simple_writer_reports_short_send() {
+        let mock = MockWriter::with_write_limit(1);
+        let mut writer = StatsWriterSimple::new(&mock, 1432);
+        writer.write(&["m"], "", "1", MetricKind::Count).unwrap();
+
+        assert!(StatsWriterTrait::flush(&mut writer).is_err());
+        assert_eq!(writer.current_transmit, "m:1|c\n");
     }
 
     #[test]
@@ -947,7 +1107,7 @@ mod tests {
     fn metric_str_maps_kinds() {
         assert_eq!(metric_str(MetricKind::Count), "c");
         assert_eq!(metric_str(MetricKind::Gauge), "g");
-        assert_eq!(metric_str(MetricKind::Timing), "ms");
+        assert_eq!(metric_str(MetricKind::Timing), "g");
     }
 
     #[test]
@@ -970,6 +1130,106 @@ mod tests {
     type PlatformBatch<T> = StatsWriterApple<T>;
     #[cfg(target_os = "linux")]
     type PlatformBatch<T> = StatsWriterLinux<T>;
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn batch_send_retries_only_unsent_datagrams() {
+        let mut messages = [0, 1, 2, 3];
+        let mut tails = Vec::new();
+        let sent = send_all_batch(&mut messages, |remaining| {
+            tails.push(remaining.to_vec());
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(sent, 4);
+        assert_eq!(
+            tails,
+            vec![vec![0, 1, 2, 3], vec![1, 2, 3], vec![2, 3], vec![3]]
+        );
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn batch_send_reports_zero_progress() {
+        let mut messages = [0, 1, 2];
+        let mut calls = 0;
+        let result = send_all_batch(&mut messages, |_| {
+            calls += 1;
+            Ok(if calls == 1 { 2 } else { 0 })
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn batch_falls_back_to_single_datagram_for_fragmented_metric() {
+        let mock = MockWriter::new();
+        let mut batch = PlatformBatch::new(&mock, 32, 8192);
+        let fragments = vec!["a"; MAX_IOVECS_PER_DATAGRAM];
+        let mut session = StatsGuard::new(&mut batch);
+        session
+            .write(&fragments, "", "1", MetricKind::Count)
+            .unwrap();
+        assert_eq!(session.flush().unwrap(), 0);
+        drop(session);
+
+        let written = mock.take_written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            written[0],
+            format!("{}:1|c\n", "a".repeat(fragments.len())).as_bytes()
+        );
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn batch_splits_before_u16_packet_length_overflows() {
+        let mut batch = PlatformBatch::new(MockWriter::new(), 32, u16::MAX);
+        let large_name = "a".repeat(65_525);
+        let mut session = StatsGuard::new(&mut batch);
+        session
+            .write(&[&large_name], "", "1", MetricKind::Count)
+            .unwrap();
+        session
+            .write(&["next"], "", "1", MetricKind::Count)
+            .unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    #[cfg_attr(miri, ignore)] // Miri does not implement UDP batch syscalls.
+    fn batch_splits_large_packets_before_iovec_limit() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let destination_addr = receiver.local_addr().unwrap();
+        let writer = UdpSocketWriter {
+            sock: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            destination_addr,
+            #[cfg(target_os = "linux")]
+            destination: destination_addr.into(),
+        };
+        let mut batch = PlatformBatch::new(writer, 32, 8192);
+        let mut session = StatsGuard::new(&mut batch);
+        for _ in 0..400 {
+            session.write(&["m"], "", "1", MetricKind::Count).unwrap();
+        }
+        assert_eq!(session.flush().unwrap(), 3);
+
+        let mut line_count = 0;
+        let mut packet = [0; 8192];
+        while line_count < 400 {
+            let len = receiver.recv(&mut packet).unwrap();
+            assert_eq!(len % b"m:1|c\n".len(), 0);
+            for line in packet[..len].chunks_exact(b"m:1|c\n".len()) {
+                assert_eq!(line, b"m:1|c\n");
+                line_count += 1;
+            }
+        }
+        assert_eq!(line_count, 400);
+    }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     #[test]

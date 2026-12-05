@@ -66,6 +66,7 @@ impl<S: BuildHasher + Clone> PartialEq for AggregatorEntryKey<S> {
         let m1 = self.metric.as_ref().as_bytes();
         let m2 = other.metric.as_ref().as_bytes();
 
+        // IDs are assigned globally and retained by clones of the same key.
         self.id == other.id
             || self.hash == other.hash
                 && self.fingerprint == other.fingerprint
@@ -211,12 +212,23 @@ pub struct HistogramWrapper {
     pub pool_id: usize,
     pub min: u64,
     pub max: u64,
+    pub sum: u128,
     pub histogram: Histogram<u64>,
     pub percentiles: Arc<[f64]>,
     pub emit_base_metrics: HistogramBaseMetrics,
 }
 
 impl HistogramWrapper {
+    /// The exact recorded sum avoids HDR bucket rounding in the emitted mean.
+    pub fn mean(&self) -> f64 {
+        // DogStatsD gauges are floating point; conversion can round only for
+        // very large accumulated sums.
+        #[allow(clippy::cast_precision_loss)]
+        {
+            self.sum as f64 / self.histogram.len() as f64
+        }
+    }
+
     pub const fn emits(&self, metric: HistogramBaseMetric) -> bool {
         self.emit_base_metrics.contains(metric)
     }
@@ -224,6 +236,7 @@ impl HistogramWrapper {
     pub fn reset(&mut self) {
         self.min = u64::MAX;
         self.max = u64::MIN;
+        self.sum = 0;
         self.histogram.reset();
     }
 
@@ -234,6 +247,7 @@ impl HistogramWrapper {
         self.histogram.record(value)?;
         self.min = min(self.min, value);
         self.max = max(self.max, value);
+        self.sum += u128::from(value);
         Ok(())
     }
 }
@@ -323,23 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregator_entry_key_equality_uses_id_or_full_signature() {
-        let same_id_left = AggregatorEntryKey {
-            metric: RylvStr::from_static("left"),
-            tags: sorted_tags(&["a:1"]),
-            hash: 1,
-            fingerprint: 10,
-            id: 99,
-        };
-        let same_id_right = AggregatorEntryKey {
-            metric: RylvStr::from_static("right"),
-            tags: sorted_tags(&["b:2"]),
-            hash: 2,
-            fingerprint: 11,
-            id: 99,
-        };
-        assert!(same_id_left == same_id_right);
-
+    fn aggregator_entry_key_equality_uses_signature_with_distinct_ids() {
         let signature_left = AggregatorEntryKey {
             metric: RylvStr::from_static("metric"),
             tags: sorted_tags(&["env:test"]),
@@ -456,6 +454,7 @@ mod tests {
             pool_id: 0,
             min: u64::MAX,
             max: u64::MIN,
+            sum: 0,
             histogram: Histogram::new_with_bounds(1, 1_000, 3).unwrap(),
             percentiles: Arc::from([0.95_f64]),
             emit_base_metrics: HistogramBaseMetrics::from([
@@ -470,6 +469,7 @@ mod tests {
         wrapper.record(84).unwrap();
         assert_eq!(wrapper.min, 42);
         assert_eq!(wrapper.max, 84);
+        assert_eq!(wrapper.sum, 126);
         assert_eq!(wrapper.histogram.len(), 2);
 
         wrapper.reset();

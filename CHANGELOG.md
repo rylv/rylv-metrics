@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-05
+
+### Added
+- Configure recycled histogram pool limits when constructing shared and TLS collectors; the default remains 100 per pool and zero disables recycling.
+- Give each UDP flush worker a distinct thread name that includes its flush interval.
+
+### Fixed
+- Keep shared collector lookups protected while concurrent writers can change the underlying table.
+- Preserve exact histogram averages and clamp percentile values to observed bounds.
+- Make TLS gauges retain the latest write across threads during drains.
+- Send client-aggregated timing values as DogStatsD gauges rather than raw `|ms` samples.
+- Retry unsent UDP batch datagrams, respect per-datagram iovec limits, and detect short writes.
+- Return worker thread startup errors from UDP collector construction.
+- Hash aggregator keys without undefined behavior and format percentile suffixes as decimal values.
+
+### Changed
+- Update dependencies in `Cargo.lock`.
+
 ## [0.6.1] - 2026-11-23
 
 ### Added

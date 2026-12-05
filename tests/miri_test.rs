@@ -40,8 +40,7 @@ impl StatsWriterTrait for MiriCustomWriter {
     ) -> MetricResult<()> {
         let metric_type = match metric_type {
             MetricKind::Count => "c",
-            MetricKind::GaugeAvg | MetricKind::Gauge => "g",
-            MetricKind::Timing => "ms",
+            MetricKind::GaugeAvg | MetricKind::Gauge | MetricKind::Timing => "g",
         };
         for metric in metrics {
             self.current.push_str(metric);
