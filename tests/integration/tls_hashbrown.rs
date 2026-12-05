@@ -38,8 +38,7 @@ where
 
         let metric_type = match frame.kind {
             MetricKind::Count => "c",
-            MetricKind::GaugeAvg | MetricKind::Gauge => "g",
-            MetricKind::Timing => "ms",
+            MetricKind::GaugeAvg | MetricKind::Gauge | MetricKind::Timing => "g",
         };
         if frame.tags.is_empty() {
             lines.push(format!("{metric}:{}|{metric_type}\n", frame.value));

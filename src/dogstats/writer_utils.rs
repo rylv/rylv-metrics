@@ -26,7 +26,7 @@ impl<'data> Transmit<'data> {
     }
 
     pub const fn enough_space_for(&self, space: u16) -> bool {
-        self.len + space <= self.max_udp_package_size
+        space <= self.max_udp_package_size.saturating_sub(self.len)
     }
 
     pub fn push(&mut self, part: IoSlice<'data>) {

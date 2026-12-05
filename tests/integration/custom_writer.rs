@@ -45,8 +45,7 @@ impl StatsWriterTrait for TestStatsWriter {
     ) -> MetricResult<()> {
         let metric_type = match metric_type {
             MetricKind::Count => "c",
-            MetricKind::GaugeAvg | MetricKind::Gauge => "g",
-            MetricKind::Timing => "ms",
+            MetricKind::GaugeAvg | MetricKind::Gauge | MetricKind::Timing => "g",
         };
         let mut buffer = self.current_buffer.lock().unwrap();
 
