@@ -35,6 +35,9 @@ fn send_all_batch<T>(
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+// Rarely, one metric has over 1024 string fragments even though its bytes fit
+// in a datagram. A fresh batch cannot reduce its iovec count.
+#[cold]
 fn send_fragmented_metric(
     writer: &impl Writer,
     metrics: &[&str],
@@ -480,6 +483,22 @@ impl<T: Writer> StatsWriterLinux<T> {
         }
         self.flush_queued_transmits()
     }
+
+    #[cold]
+    fn write_metric_exceeding_iovec_limit(
+        &mut self,
+        metrics: &[&str],
+        tags: &str,
+        value: &str,
+        metric_type: &str,
+        metric_len: usize,
+    ) -> MetricResult<()> {
+        if self.current_transmit.len() > 0 {
+            self.queue_current_transmit();
+        }
+        self.flush_queued_transmits()?;
+        send_fragmented_metric(&self.writer, metrics, tags, value, metric_type, metric_len)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -522,15 +541,9 @@ impl<T: Writer> BorrowingStatsWriter for StatsWriterLinux<T> {
             return Err(format!("Metric is larger than {}", self.max_udp_packet_size).into());
         }
 
-        // Keep every datagram below the kernel's iovec limit, including empty parts.
         let metric_iovecs = metrics.len() + if tags.is_empty() { 5 } else { 7 };
         if metric_iovecs > MAX_IOVECS_PER_DATAGRAM {
-            if self.current_transmit.len() > 0 {
-                self.queue_current_transmit();
-            }
-            self.flush_queued_transmits()?;
-            return send_fragmented_metric(
-                &self.writer,
+            return self.write_metric_exceeding_iovec_limit(
                 metrics,
                 tags,
                 value,
@@ -720,6 +733,22 @@ impl<T: Writer> StatsWriterApple<T> {
         }
         self.flush_queued_transmits()
     }
+
+    #[cold]
+    fn write_metric_exceeding_iovec_limit(
+        &mut self,
+        metrics: &[&str],
+        tags: &str,
+        value: &str,
+        metric_type: &str,
+        metric_len: usize,
+    ) -> MetricResult<()> {
+        if self.current_transmit.len() > 0 {
+            self.queue_current_transmit();
+        }
+        self.flush_queued_transmits()?;
+        send_fragmented_metric(&self.writer, metrics, tags, value, metric_type, metric_len)
+    }
 }
 
 const fn metric_str(metric_type: MetricKind) -> &'static str {
@@ -762,12 +791,7 @@ impl<T: Writer> BorrowingStatsWriter for StatsWriterApple<T> {
 
         let metric_iovecs = metrics.len() + if tags.is_empty() { 5 } else { 7 };
         if metric_iovecs > MAX_IOVECS_PER_DATAGRAM {
-            if self.current_transmit.len() > 0 {
-                self.queue_current_transmit();
-            }
-            self.flush_queued_transmits()?;
-            return send_fragmented_metric(
-                &self.writer,
+            return self.write_metric_exceeding_iovec_limit(
                 metrics,
                 tags,
                 value,
