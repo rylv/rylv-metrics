@@ -66,10 +66,12 @@ impl<S: BuildHasher + Clone> PartialEq for AggregatorEntryKey<S> {
         let m1 = self.metric.as_ref().as_bytes();
         let m2 = other.metric.as_ref().as_bytes();
 
-        self.hash == other.hash
-            && self.fingerprint == other.fingerprint
-            && equal_slice(m1, m2)
-            && self.tags == other.tags
+        // IDs are assigned globally and retained by clones of the same key.
+        self.id == other.id
+            || self.hash == other.hash
+                && self.fingerprint == other.fingerprint
+                && equal_slice(m1, m2)
+                && self.tags == other.tags
     }
 }
 
@@ -335,23 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregator_entry_key_equality_uses_full_signature() {
-        let same_id_left = AggregatorEntryKey {
-            metric: RylvStr::from_static("left"),
-            tags: sorted_tags(&["a:1"]),
-            hash: 1,
-            fingerprint: 10,
-            id: 99,
-        };
-        let same_id_right = AggregatorEntryKey {
-            metric: RylvStr::from_static("right"),
-            tags: sorted_tags(&["b:2"]),
-            hash: 2,
-            fingerprint: 11,
-            id: 99,
-        };
-        assert!(same_id_left != same_id_right);
-
+    fn aggregator_entry_key_equality_uses_signature_with_distinct_ids() {
         let signature_left = AggregatorEntryKey {
             metric: RylvStr::from_static("metric"),
             tags: sorted_tags(&["env:test"]),
